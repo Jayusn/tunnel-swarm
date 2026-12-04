@@ -15,7 +15,7 @@ roslaunch rrt_minco_adapter compare_saved_map.launch planners:=diff map_file:=$H
 
 同时对比三个算法：
 roslaunch rrt_minco_adapter compare_saved_map.launch planners:=rrt,super,diff map_file:=$HOME/rrt_maps/site.json
-红色：RRT+MINCO；绿色：SUPER；蓝色：官方 Diff 定高适配。
+红色：RRT+MINCO；绿色：SUPER；橙色加粗：官方 Diff 定高适配。
 规划失败时该算法没有路线，屏幕状态显示 FAILED，终端给出日志路径。
 输出文件默认位于 ~/target_reports/rrt_super_current_map；每个算法独立 JSON。
 不要同时运行多个对比窗口，它们会使用相同显示话题。
@@ -60,3 +60,30 @@ total_wall_s 还包含进程启动/加载及公共校验；不可把不同统计
 初始分段参考长度 1.5 m 时，site.json 的 (0,0)->(4,4) 测试碰撞复检失败。
 当前 manager/polyTraj_piece_length 固定为 1.0 m；高度、净空、速度及加速度限制不变。
 未验证该地图的 Diff 实飞；没有执行起飞或解锁。
+
+Diff 实飞操作（保存地图模式）：
+1. 地面退出上一轮飞行任务、控制器及对比窗口。无人机放回建图起点附近，保持近似朝向；保持未解锁，CH8低位、CH10低位。
+2. 终端一启动并保持运行：
+bash ~/match_ws/shfiles/start_rrt_flight_all.sh diff "$HOME/rrt_maps/site.json"
+等到“链路已启动”，确认没有超时或节点退出。
+3. 终端二配置环境并匹配保存地图：
+source ~/match_ws/devel/setup.bash
+source ~/match_ws/shfiles/configure_dual_uav_ros_network.sh
+configure_dual_uav_ros_network uav0
+rosservice call /UAV0/rrt/freeze_map "{}"
+此时 freeze_map 执行旧地图与本次定位对齐；确认 success: True、地图与实际场景重合。
+可在这个终端先运行地面验证：
+rosrun rrt_minco_adapter ground_plan.py _planner:=diff _output_dir:=$HOME/.ros/diff_ground_check
+确认规划成功、路线合理。此命令只显示虚拟起点路线，不发送飞行指令。
+4. 终端三录包（入口不会自动录包）：
+bash ~/match_ws/shfiles/record_rrt_flight.sh
+看到 Recording to ...bag 后开始记录，保存到 ~/flight_bags，约1GB分包；diff 仍使用兼容的 rrt_flight 文件名前缀。
+5. 保持CH8低位、CH10低位，通过现有遥控器解锁操作使飞控 armed=true，再切入OFFBOARD。
+不能把切OFFBOARD等同于解锁。起飞后由操作者确认已升至0.5m附近，再将CH8拨高位。
+当前任务没有高度/速度起飞门槛，不能在地面提前拨高位。
+CH8高位允许任务从真实里程计位置重新规划并跟踪，XY须距名义起点不超过0.5m。
+实际飞行路线可能与地面虚拟起点预览略有不同。
+6. 飞向(4,4,0.5)，满足到点条件后不额外悬停2秒，进入MPC降落，参考下降速度0.2m/s。
+需要提前降落：CH10从低位拨到高位；紧急情况使用已经验证的遥控接管方式，不要靠关闭终端处理。
+7. 落地解除武装后，录包终端Ctrl+C并等待保存，再退出规划和启动终端。
+说明：当前只完成离线规划与接口验证，不能据此宣称Diff实飞已经验证通过。

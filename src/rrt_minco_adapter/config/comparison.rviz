@@ -49,10 +49,10 @@ Visualization Manager:
       Name: Official Diff fixed-height path
       Enabled: true
       Topic: /UAV0/rrt/diff_comparison_path
-      Color: 40; 100; 255
+      Color: 255; 140; 0
       Alpha: 1
-      Line Style: Lines
-      Line Width: 0.04
+      Line Style: Billboards
+      Line Width: 0.07
       Value: true
     - Class: rviz/MarkerArray
       Name: Endpoints and planning status
