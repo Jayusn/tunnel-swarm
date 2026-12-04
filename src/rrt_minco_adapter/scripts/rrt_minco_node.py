@@ -23,8 +23,8 @@ from plan_rrt import solve
 class RrtMincoNode:
     def __init__(self):
         self.planner = rospy.get_param('~planner', 'rrt')
-        if self.planner not in ('rrt', 'super'):
-            raise ValueError('planner must be rrt or super')
+        if self.planner not in ('rrt', 'super', 'diff'):
+            raise ValueError('planner must be rrt, super or diff')
         scene_file = rospy.get_param('~scene_file', '')
         self.scene = json.loads(Path(scene_file).expanduser().read_text()) if scene_file else None
         self.frame = rospy.get_param('~frame_id', 'UAV0/camera_init')
@@ -152,6 +152,9 @@ class RrtMincoNode:
             if self.planner == 'super':
                 from plan_super import solve as super_solve
                 trajectory, result = super_solve(scene, [p.x, p.y], [g.x, g.y], height=g.z, **self.options)
+            elif self.planner == 'diff':
+                from plan_diff import solve as diff_solve
+                trajectory, result = diff_solve(scene, [p.x, p.y], [g.x, g.y], height=g.z, **self.options)
             else:
                 trajectory, result = solve(scene, [p.x, p.y], [g.x, g.y], **self.options)
             result['planner'] = self.planner

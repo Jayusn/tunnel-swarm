@@ -11,6 +11,7 @@ from std_msgs.msg import String
 sys.path.insert(0, str(Path(rospkg.RosPack().get_path('rrt_minco_adapter'))/'scripts'))
 from plan_rrt import solve as solve_rrt
 from plan_super import solve as solve_super
+from plan_diff import solve as solve_diff
 
 
 def main():
@@ -31,14 +32,20 @@ def main():
     if rospy.get_param('~visualize', False):
         from comparison_view import ComparisonView
         view = ComparisonView(payload, scene, start, goal, height)
+    planners = rospy.get_param('~planners', ['rrt', 'super'])
+    if isinstance(planners, str): planners = planners.split(',')
+    solvers = {'rrt': solve_rrt, 'super': solve_super, 'diff': solve_diff}
+    if not planners or any(p not in solvers for p in planners):
+        raise ValueError('planners must contain rrt, super or diff')
     rows = []
     states = {}
     for trial in range(int(rospy.get_param('~trials', 1))):
-        for name, solve in [('rrt', solve_rrt), ('super', solve_super)]:
+        for name in planners:
+            solve = solvers[name]
             row = dict(planner=name, trial=trial, start=start, goal=goal, height=height, **options)
             began = time.monotonic()
             try:
-                trajectory, result = solve(scene, start, goal, **options, **({'height':height} if name=='super' else {}))
+                trajectory, result = solve(scene, start, goal, **options, **({'height':height} if name!='rrt' else {}))
                 times = np.linspace(0, trajectory.total_time, max(2, int(trajectory.total_time/.02)+1))
                 pos = np.array([trajectory.sample(t)[0] for t in times])
                 jerk2 = np.array([np.sum(trajectory.derivative(t, 3)**2) for t in times])

@@ -15,7 +15,7 @@ class ComparisonView:
         self.map_pub = rospy.Publisher('/UAV0/rrt/comparison_map', Marker, queue_size=1, latch=True)
         self.status_pub = rospy.Publisher('/UAV0/rrt/comparison_status', MarkerArray, queue_size=1, latch=True)
         self.paths = {name: rospy.Publisher('/UAV0/rrt/'+name+'_comparison_path', Path,
-                                          queue_size=1, latch=True) for name in ('rrt', 'super')}
+                                          queue_size=1, latch=True) for name in ('rrt', 'super', 'diff')}
         marker = self.marker(0, Marker.CUBE_LIST)
         marker.scale.x = marker.scale.y = marker.scale.z = scene.get('resolution', .1)
         points = payload.get('voxels')
@@ -61,7 +61,7 @@ class ComparisonView:
             text.color.r, text.color.g, text.color.b = color
             text.text = ('Start' if index == 0 else 'Goal') + ' (%g,%g)' % tuple(xy)
             array.markers.append(text)
-        for index, name in enumerate(('rrt', 'super')):
+        for index, name in enumerate(('rrt', 'super', 'diff')):
             text = self.marker(index+4, Marker.TEXT_VIEW_FACING)
             text.pose.position = Point(x=self.start[0]+1., y=self.start[1]-.6, z=1.+index*.3)
             text.scale.z = .14

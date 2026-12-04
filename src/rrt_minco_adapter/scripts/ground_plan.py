@@ -43,8 +43,11 @@ def main():
     if planner == 'super':
         from plan_super import solve as solver
         options['height'] = height
+    elif planner == 'diff':
+        from plan_diff import solve as solver
+        options['height'] = height
     elif planner != 'rrt':
-        raise ValueError('planner must be rrt or super')
+        raise ValueError('planner must be rrt, super or diff')
     trajectory, result = solver(
         scene, start=start, goal=goal,
         speed=float(rospy.get_param('~speed', .2)),

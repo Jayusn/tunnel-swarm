@@ -1,0 +1,61 @@
+官方 Diff-Planner 定高对比接入
+
+来源：https://github.com/DifferentialRobotics/Diff-Planner
+固定提交：5f8551203426b371c22de55e5961d04cf7639c60
+原始源码：~/diff_official_bundle/upstream（保持原样）
+适配构建：~/diff_official_bundle/adapter_ws
+本机原有 match_ws/src/Diff-Planner 的通道探索等定制逻辑不用于本对比。
+
+首次编译：
+bash ~/match_ws/src/rrt_minco_adapter/official_diff/build.sh
+
+只做保存地图规划，并打开 RViz（不启动飞控）：
+source ~/match_ws/devel/setup.bash
+roslaunch rrt_minco_adapter compare_saved_map.launch planners:=diff map_file:=$HOME/rrt_maps/site.json
+
+同时对比三个算法：
+roslaunch rrt_minco_adapter compare_saved_map.launch planners:=rrt,super,diff map_file:=$HOME/rrt_maps/site.json
+红色：RRT+MINCO；绿色：SUPER；蓝色：官方 Diff 定高适配。
+规划失败时该算法没有路线，屏幕状态显示 FAILED，终端给出日志路径。
+输出文件默认位于 ~/target_reports/rrt_super_current_map；每个算法独立 JSON。
+不要同时运行多个对比窗口，它们会使用相同显示话题。
+
+已有冻结地图时单独地面验证：
+rosrun rrt_minco_adapter ground_plan.py _planner:=diff _output_dir:=$HOME/.ros/diff_ground_check
+
+飞行链路入口（仅在规划和不解锁联调通过后使用）：
+bash ~/match_ws/shfiles/start_rrt_flight_all.sh diff "$HOME/rrt_maps/site.json"
+使用原有保存地图重定位、任务、MPC、遥控器及录包流程。
+此命令不是自动解锁指令；规划成功也不等于完成实飞验证。
+
+共同实验条件：
+- 同一保存地图、同一坐标系与本次开机重定位。
+- 默认地面比较起点 (0,0)，终点 (4,4)，参考轨迹高度始终 0.5 m。
+- 实飞入口沿用公共任务，从真实里程计位置规划；实际起点可能与名义起点有差异，应在报告中记录。
+- 边界来自保存地图；当前预期 [-2,6] x [-2,6]，不擅自扩大地图或补造自由空间。
+- 障碍净空 0.2 m，加跟踪余量 0.1 m，共 0.3 m；边界净空 0。
+- 速度上限 0.2 m/s，加速度上限 0.8 m/s；共用 MPC 和飞行指令接口。
+- 不能仅凭上述配置宣称所有实飞条件完全相同：还需保存地图、真实起点、参数、版本、电池及定位情况。
+
+相对官方源码的改动（prepare.py 可审计、可重建）：
+1. 增加只做一次规划的 worker，直接调用官方 DiffPlannerManager::reboundReplan。
+   不使用官方探索/多航点 FSM 或官方控制器，适配现有静态地图点到点比较。
+2. 地图查询接入相同矩形障碍及 0.3 m 膨胀，不使用本机定制建图逻辑。
+   A* 被限制在 z=0.5 平面；未知区域语义沿用输入场景，不额外推断。
+3. 优化器固定内部路点 z、清零其 z 梯度，起终点 z 速度/加速度为零。
+   不是先求三维路线再压平；原 A* 和轨迹优化逻辑仍来自固定官方版本。
+4. 五次多项式高位补零，使用现有连续 Bezier 净空、定高、连续性校验。
+   按速度/加速度上界统一时间缩放，不修改路径几何。
+5. 官方代价权重沿用配置值；额外 0.1 m/0.5 m 障碍代价是优化偏好，不代替共同 0.3 m 硬净空校验。
+   各算法的内部地图离散化、软代价、搜索策略仍不同，不能称内部实现完全一致。
+
+报告名称建议：“官方 Diff-Planner（固定提交）的静态地图定高适配版本”。
+不能称“未经修改的官方完整三维系统”，也不是纯前端比较：各自后端优化仍参与。
+时间统计 native_wall_s 是 worker 的规划调用耗时（含原生可视化发布），
+total_wall_s 还包含进程启动/加载及公共校验；不可把不同统计边界混作纯算法速度。
+每次运行保存参数、原始轨迹和日志到 ~/.ros/diff_matchws/diff_*/。
+
+2026-12-04 本机验证：
+官方独立工作区已编译；空场景、单障碍绕行通过，障碍内起点拒绝。
+当时 site.json 的 (0,0)->(4,4) 测试返回原生优化失败，无合格路线。
+未验证该地图的 Diff 实飞；没有执行起飞或解锁。

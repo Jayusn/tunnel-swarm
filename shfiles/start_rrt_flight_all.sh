@@ -3,7 +3,7 @@
 set -e
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 if [[ "${1:-}" == "--help" ]]; then
-  echo '用法：bash ~/match_ws/shfiles/start_rrt_flight_all.sh [rrt|super] [保存地图JSON路径]'
+  echo '用法：bash ~/match_ws/shfiles/start_rrt_flight_all.sh [rrt|super|diff] [保存地图JSON路径]'
   echo '启动基础链路、所选规划任务、AutoTrans MPC和RViz；提供地图路径时加载旧地图，否则新建FUEL地图。'
   echo '先在地面退出上一轮任务/建图/控制器；已有雷达、定位和MAVROS保留。'
   echo '扫描后另开终端冻结地图；CH8低位遥控解锁并切入OFFBOARD，升至0.5m后CH8拨高执行任务。'
@@ -18,7 +18,11 @@ if [[ -n "$map_file" ]]; then
 fi
 map_frame="UAV0/camera_init"
 [[ -z "$map_file" ]] || map_frame="UAV0/saved_map"
-case "$planner" in rrt|super) ;; *) echo '用法：start_rrt_flight_all.sh [rrt|super] [保存地图JSON路径]' >&2; exit 2 ;; esac
+case "$planner" in rrt|super|diff) ;; *) echo '用法：start_rrt_flight_all.sh [rrt|super|diff] [保存地图JSON路径]' >&2; exit 2 ;; esac
+if [[ "$planner" == diff && ! -x "$HOME/diff_official_bundle/adapter_ws/devel/lib/diff_planner/diff_static_planner" ]]; then
+  echo '请先编译官方 Diff：bash ~/match_ws/src/rrt_minco_adapter/official_diff/build.sh' >&2
+  exit 2
+fi
 if [[ "$planner" == super && ! -x "$HOME/rrt_super_bundle/adapter_ws/devel/lib/super_gazebo_adapter/super_static_planner_node" ]]; then
   echo '请先编译 SUPER：env -u CMAKE_PREFIX_PATH -u ROS_PACKAGE_PATH -u PYTHONPATH bash ~/rrt_super_bundle/scripts/build_super.sh' >&2
   exit 1
