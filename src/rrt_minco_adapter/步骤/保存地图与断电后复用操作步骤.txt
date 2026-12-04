@@ -1,3 +1,19 @@
+RRT+minico：
+bash ~/match_ws/shfiles/start_rrt_flight_all.sh rrt "$HOME/rrt_maps/site.json"
+super：
+bash ~/match_ws/shfiles/start_rrt_flight_all.sh super "$HOME/rrt_maps/site.json"
+
+匹配地图：
+source ~/match_ws/devel/setup.bash
+source ~/match_ws/shfiles/configure_dual_uav_ros_network.sh
+configure_dual_uav_ros_network uav0
+
+rosservice call /UAV0/rrt/freeze_map "{}"
+
+录包：
+bash ~/match_ws/shfiles/record_rrt_flight.sh
+
+
 当前终点：(4,4,0.5)；起点(0,0,0.5)，规划范围[-2,6]×[-2,6]。重新启动入口后生效。
 
 最新终点更新：(3.5,5,0.5)。起点(0,0,0.5)、地图范围[-2,6]×[-2,6]不变。重新启动入口后生效。
