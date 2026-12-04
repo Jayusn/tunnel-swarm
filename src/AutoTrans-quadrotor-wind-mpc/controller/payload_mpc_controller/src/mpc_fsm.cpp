@@ -1593,7 +1593,10 @@ namespace PayloadMPC
 	{
 		if (params_.thr_map_.accurate_thrust_model != 1)
 			return ThrustModelGateReason::DISABLED_BY_PARAM;
-		if (fsm_state != AUTO_HOVER && fsm_state != CMD_CTRL)
+		// RPM 标定估计电机指令到物理推力的映射，不是外力估计。
+		// 起飞离地后也需要修正初始映射偏差；下方仍要求已解锁、
+		// OFFBOARD、PX4 确认 IN_AIR 以及新鲜有效的 RPM。
+		if (fsm_state != AUTO_HOVER && fsm_state != CMD_CTRL && fsm_state != AUTO_TAKEOFF)
 			return ThrustModelGateReason::MODE_BLOCKED;
 		if (state_data.rcv_stamp.isZero() ||
 			(now - state_data.rcv_stamp).toSec() >= params_.msg_timeout_.state)
