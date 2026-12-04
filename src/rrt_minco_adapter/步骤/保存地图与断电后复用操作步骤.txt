@@ -2,6 +2,8 @@ RRT+minico：
 bash ~/match_ws/shfiles/start_rrt_flight_all.sh rrt "$HOME/rrt_maps/site.json"
 super：
 bash ~/match_ws/shfiles/start_rrt_flight_all.sh super "$HOME/rrt_maps/site.json"
+diff：
+bash ~/match_ws/shfiles/start_rrt_flight_all.sh diff "$HOME/rrt_maps/site.json"
 
 匹配地图：
 source ~/match_ws/devel/setup.bash
@@ -10,9 +12,18 @@ configure_dual_uav_ros_network uav0
 
 rosservice call /UAV0/rrt/freeze_map "{}"
 
+地面规划：
+diff：
+rosrun rrt_minco_adapter ground_plan.py _planner:=diff _output_dir:=$HOME/.ros/diff_ground_check
 录包：
 bash ~/match_ws/shfiles/record_rrt_flight.sh
 
+
+对比：
+source ~/match_ws/devel/setup.bash
+roslaunch rrt_minco_adapter compare_saved_map.launch \
+  planners:=rrt,super,diff \
+  map_file:=$HOME/rrt_maps/site.json
 
 当前终点：(4,4,0.5)；起点(0,0,0.5)，规划范围[-2,6]×[-2,6]。重新启动入口后生效。
 
