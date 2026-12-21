@@ -19,16 +19,14 @@ def obstacle(case, tick):
     if case == 'clear' or tick < 60 or (case == 'remove' and tick >= 200):
         return None
     if case in ('blocked', 'remove'):
-        box = ([2.15, 2., .75], [.3, 8.4, 1.5])
-    elif case == 'moving':
+        return ([2.15, 2., .75], [.3, 8.4, 1.5])
+    height = .6 if case == 'low' else .8
+    y = 3.45
+    if case == 'moving':
         if tick >= 360:
             return None
         y = 2.45 + 2.*(tick-60)/300.
-        return ([2.15, y, .75], [.5, .5, 1.5])
-    else:
-        height = .6 if case == 'low' else 1.5
-        box = ([2.15, 3.45, height/2], [.5, .5, height])
-    return box
+    return ([2.15, y, height/2], [.4, .4, height])
 
 
 def voxelize(box, resolution):
