@@ -26,57 +26,64 @@ def repair(tr, join, scene, prediction, half, seed):
     indices = np.flatnonzero(tr.times[:-1] > hits[-1]+1.)
     if not len(indices):
         return None
-    i = indices[min(len(indices)-1, int(not prediction.velocity.any()))]
-    end = tr.times[i]
-    tail = (tr.derivative(end, 1), tr.derivative(end, 2))
-    if prediction.velocity.any():
-        # Add time ahead of the encounter using a smooth clock. Re-solve
-        # MINCO with both physical boundary states, not a scaled endpoint.
-        grid = np.linspace(join, end, int(np.ceil(end-join))+1)
-        u = np.clip((grid-join)/max(.1, hits[0]-join), 0., 1.)
-        knots = np.array([tr.derivative(t) for t in grid])
-        fallback = None
-        for delay in (1., 2., 4., 6., 7., 8.):
-            guide = SimpleNamespace(optimized_knots=knots,
-                                    durations=np.diff(grid+delay*u*u*(3-2*u)))
-            try:
-                patch = MovingTrajectory(guide, scene, *head, end_va=tail, heads=(1.,))
-                candidate = splice(patch, tr, i)
-                if clear(candidate):
-                    candidate.rejoin['method'] = 'retime'
-                    # Prefer the same interpolation room as the RRT front end.
-                    if prediction.clear(candidate, 0., candidate.total_time, half+.035, rolling=False):
-                        return candidate
-                    if fallback is None:
-                        fallback = candidate
-            except (ValueError, np.linalg.LinAlgError):
-                continue
-
-        if fallback is not None:
-            return fallback
-
-    # Guide the original bidirectional RRT* around the predicted encounter,
-    # rather than excluding the complete swept volume from every time slice.
-    goal = tr.derivative(end)
-    low = np.maximum(scene.low[:2], np.minimum(start[:2], goal[:2])-.65)
-    high = np.minimum(scene.high[:2], np.maximum(start[:2], goal[:2])+.65)
-    domain = (low[0], high[0], low[1], high[1], *scene.bounds[4:])
+    dynamic = prediction.velocity.any()
     encounter = times[margin.argmin()]-join
-    for attempt in range(2):
-        box = (np.asarray(center)+prediction.velocity*(encounter+attempt*2.), size)
-        local = scene.with_box(box)
+    best, best_cost = None, (True, np.inf)
+    for attempt in range(3):
+        # Try the nearest downstream knot before widening the repair window.
+        i = indices[min(attempt, len(indices)-1)]
+        end = tr.times[i]
+        goal = tr.derivative(end)
+        tail = (tr.derivative(end, 1), tr.derivative(end, 2))
+        low = np.maximum(scene.low[:2], np.minimum(start[:2], goal[:2])-.65)
+        high = np.minimum(scene.high[:2], np.maximum(start[:2], goal[:2])+.65)
+        z_min = center[2]+size[2]/2+half[2]+.035
+        floor = max(scene.low[2], z_min) if attempt == 0 and z_min < scene.high[2] else scene.low[2]
+        domain = (low[0], high[0], low[1], high[1], floor, scene.high[2])
+
+        # Search a crossing route first for a moving box. Its actual passage
+        # time must clear the prediction. Also search spatial detours.
+        crossing = dynamic and attempt == 0
+        box = (np.asarray(center)+prediction.velocity*(encounter+2.*attempt), size)
+        local = scene if crossing else scene.with_box(box)
         try:
-            route, _ = plan(local.padded(.035), start, goal, seed=seed+attempt,
-                            sample_bounds=domain, step=.6, connect=1.2, line_bias=.45*attempt,
-                            timeout=.055, optimization_time=.005)
+            route, stats = plan(local.padded(.035), start, goal, seed=seed+attempt,
+                                sample_bounds=domain, step=.3 if attempt == 0 else .6,
+                                connect=.6 if attempt == 0 else 1.2,
+                                line_bias=.45 if attempt == 2 else 0.,
+                                timeout=.055, optimization_time=.005)
             guide = build_trajectory(route, local, speed=.2, acceleration=.8,
                                      time_optimization=False, position_speed_weight=1.,
                                      compact_constraints=True, position_ftol=1e-6)
-            patch = MovingTrajectory(guide, scene, *head, end_va=tail)
-            candidate = splice(patch, tr, i)
-            if clear(candidate):
-                candidate.rejoin['method'] = 'rrt_minco'
-                return candidate
         except (ValueError, RuntimeError, np.linalg.LinAlgError):
             continue
-    return None
+
+        # Timing changes apply only to knots optimized from this RRT route.
+        u = np.clip(np.r_[0., np.cumsum(guide.durations)]/max(.1, hits[0]-join), 0., 1.)
+        for delay in ((0., 1., 2., 4., 6., 7., 8.) if crossing else (0.,)):
+            timed = SimpleNamespace(optimized_knots=guide.optimized_knots,
+                                    durations=guide.durations+delay*np.diff(u*u*(3-2*u)))
+            try:
+                patch = MovingTrajectory(timed, scene, *head, end_va=tail)
+                candidate = splice(patch, tr, i)
+            except (ValueError, np.linalg.LinAlgError):
+                continue
+            if not clear(candidate):
+                continue
+            # Compare full remaining curves, including the unchanged suffix.
+            steps = np.diff(candidate.points, axis=0)
+            length = np.linalg.norm(steps, axis=1).sum()
+            backtrack = (abs(steps).sum(axis=0)-abs(steps.sum(axis=0))).sum()/2
+            # Give one second of remaining time the weight of 2 cm.
+            cost = length+backtrack+.02*candidate.total_time
+            roomy = not dynamic or prediction.clear(candidate, 0., candidate.total_time,
+                                                     half+.035, rolling=False)
+            cost = (not roomy, cost)
+            if cost < best_cost:
+                candidate.rejoin.update(method='rrt_minco', rrt_seed=stats['seed'],
+                                        rrt_nodes=stats['nodes'], delay_s=delay,
+                                        rrt_route=np.asarray(route).tolist())
+                best, best_cost = candidate, cost
+            if roomy:
+                break
+    return best

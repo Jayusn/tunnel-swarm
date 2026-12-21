@@ -141,13 +141,16 @@ def plan_trajectory(data, z_max=1.2, seed=7, start=(0., 0., .5),
     goal = (4., 4., .5)
     # Leave interpolation room around the polyline. Check the actual curve separately.
     search = scene.padded(.035)
-    def fit(route):
+    def fit(route, stats):
         guide = build_trajectory(route, scene, speed=.2, acceleration=.8,
                                  position_length_weight=1., position_speed_weight=1.,
                                  time_optimization=not online, pair_search=not online)
         if initial_va is not None:
             from moving_minco import MovingTrajectory
-            return MovingTrajectory(guide, scene, *initial_va)
+            guide = MovingTrajectory(guide, scene, *initial_va)
+        if online:
+            guide.rejoin = dict(method='rrt_minco', rrt_seed=stats['seed'],
+                                rrt_nodes=stats['nodes'], rrt_route=np.asarray(route).tolist())
         return guide
 
     if online and dynamic:
@@ -163,9 +166,9 @@ def plan_trajectory(data, z_max=1.2, seed=7, start=(0., 0., .5),
             high = np.minimum(scene.high[:2], np.maximum(start[:2], goal[:2])+margin)
             domain = (low[0], high[0], low[1], high[1], *scene.bounds[4:])
             try:
-                route, _ = plan(search, start, goal, seed=seed+attempt//2, iterations=6000,
+                route, stats = plan(search, start, goal, seed=seed+attempt//2, iterations=6000,
                                 sample_bounds=domain, timeout=.22, optimization_time=.04)
-                candidate = fit(route)
+                candidate = fit(route, stats)
             except (RuntimeError, ValueError, np.linalg.LinAlgError):
                 continue
             length = np.linalg.norm(np.diff(candidate.points, axis=0), axis=1).sum()
@@ -175,10 +178,10 @@ def plan_trajectory(data, z_max=1.2, seed=7, start=(0., 0., .5),
             return best
 
     # Keep the whole workspace available if a local passage cannot be found.
-    route, _ = plan(search, start, goal, seed=seed, iterations=6000,
+    route, stats = plan(search, start, goal, seed=seed, iterations=6000,
                     line_bias=.5 if online and not dynamic else 0.,
                     timeout=.55 if online else 8., optimization_time=.015 if online else .35)
-    return fit(route)
+    return fit(route, stats)
 
 
 def solve(data, z_max=1.2, seed=7):

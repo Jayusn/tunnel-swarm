@@ -32,7 +32,7 @@ def run(sim, case):
                 sampled_box_margin_m=round(gap, 5) if np.isfinite(gap) else '',
                 switches=sim.switches, brakes=sim.brakes,
                 local=sum('rejoin_s' in h for h in sim.handovers),
-                retimed=sum(h.get('method') == 'retime' for h in sim.handovers),
+                retimed=sum(h.get('delay_s', 0.) > 0. for h in sim.handovers),
                 max_pva_error=max((max(h['pva_errors']+h.get('rejoin_errors', []))
                                    for h in sim.handovers), default=0.),
                 over_budget=int(sum(costs > LEAD_TICKS*DT*1000)),

@@ -103,7 +103,7 @@ class OnlineTests(unittest.TestCase):
         from preview_3d import plan_trajectory
         curves = [SimpleNamespace(points=[(0,0,.5), (0,4,.5), (4,4,.5)]),
                   SimpleNamespace(points=[(0,0,.5), (2,2,.7), (4,4,.5)])]
-        with patch('preview_3d.plan', return_value=([], {})) as search, \
+        with patch('preview_3d.plan', return_value=([], dict(seed=7, nodes=2))) as search, \
                 patch('preview_3d.build_trajectory', side_effect=curves):
             best = plan_trajectory(self.data, online=True, dynamic=True)
             self.assertIs(best, curves[1])
@@ -111,7 +111,7 @@ class OnlineTests(unittest.TestCase):
             for call in search.call_args_list:
                 self.assertEqual(call.kwargs['sample_bounds'][4:], (.4, 1.2))
                 self.assertEqual(call.args[0].bounds[:4], (-2,6,-2,6))
-        with patch('preview_3d.plan', side_effect=[RuntimeError('blocked')]*4+[([], {})]) as search, \
+        with patch('preview_3d.plan', side_effect=[RuntimeError('blocked')]*4+[([], dict(seed=7, nodes=2))]) as search, \
                 patch('preview_3d.build_trajectory', return_value=curves[0]):
             self.assertIs(plan_trajectory(self.data, online=True, dynamic=True), curves[0])
             self.assertNotIn('sample_bounds', search.call_args.kwargs)
@@ -121,12 +121,19 @@ class OnlineTests(unittest.TestCase):
         sim = Simulation(self.data, 'clear')
         self.addCleanup(sim.pool.shutdown)
         tr = sim.initial
-        for velocity, method in (([.25,-.25,0.], 'retime'), ([0.,0.,0.], 'rrt_minco')):
+        for velocity in ([.25,-.25,0.], [0.,0.,0.]):
             prediction = Predictor()
             prediction.velocity = np.array(velocity)
             prediction.box = (tr.derivative(15.)-prediction.velocity*10, [.2]*3)
             result = repair(tr, 5., sim.base, prediction, sim.half, 7)
-            self.assertEqual(result.rejoin['method'], method)
+            self.assertEqual(result.rejoin['method'], 'rrt_minco')
+            self.assertGreater(result.rejoin['rrt_nodes'], 2)
+            route = result.rejoin['rrt_route']
+            np.testing.assert_allclose(route[0], tr.derivative(5.))
+            np.testing.assert_allclose(route[-1], tr.derivative(result.rejoin['rejoin_s']))
+            with patch('local_repair.plan', side_effect=RuntimeError('no RRT route')) as search:
+                self.assertIsNone(repair(tr, 5., sim.base, prediction, sim.half, 7))
+                self.assertTrue(search.called)
             self.assertTrue(prediction.clear(result, 0., result.total_time, sim.half, rolling=False))
             self.assertLessEqual(result.velocity_bound, .2)
             self.assertLessEqual(result.acceleration_bound, .8)
