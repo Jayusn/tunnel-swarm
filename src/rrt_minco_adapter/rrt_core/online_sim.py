@@ -6,7 +6,8 @@ import numpy as np
 from local_repair import repair
 from preview_3d import VoxelScene, plan_trajectory
 
-SCENARIOS = ('clear', 'box', 'low', 'blocked', 'remove', 'moving', 'multi', 'successive')
+SCENARIOS = ('clear', 'box', 'low', 'blocked', 'remove', 'moving', 'multi', 'successive',
+             'accelerate', 'stop', 'turn', 'variable')
 DT = .1
 BRAKE = 3.
 LEAD_TICKS = 14
@@ -38,6 +39,27 @@ def obstacle(case, tick):
 
 def observations(case, tick):
     """Ideal sensor with stable object IDs. Only this frame reaches the planner."""
+    if case in ('accelerate', 'stop', 'turn', 'variable'):
+        boxes = {}
+        if 60 <= tick < 360:
+            t = (tick-60)*DT
+            # Accelerate for 8 s and then cruise. A second profile brakes
+            # from 0.12 m/s to rest over 4 s, then starts again.
+            u = min(t, 8.)
+            if case in ('accelerate', 'variable'):
+                a = .012 if case == 'accelerate' else .02
+                boxes[0] = ([2.15, 1.95+a*u*(t-.5*u), .4], [.2,.2,.8])
+            if case in ('stop', 'variable'):
+                b = np.clip(t-6., 0., 4.)
+                y = 2.45+.12*min(t, 10.)-.015*b*b+.09*max(t-17., 0.)
+                boxes[1] = ([2.15 if case == 'stop' else 3.45, y, .4], [.2,.2,.8])
+            if case in ('turn', 'variable'):
+                # Quarter circle with continuous tangential velocity.
+                angle = np.clip((t-6.)*.2, 0., np.pi/2)
+                x = 1.45+.1*min(t, 6.)+.5*np.sin(angle)
+                y = (2.45 if case == 'turn' else 2.95)+.5*(1-np.cos(angle))+.1*max(t-6.-np.pi/.4, 0.)
+                boxes[2] = ([float(x), float(y), .4], [.2,.2,.8])
+        return boxes
     if case not in ('multi', 'successive'):
         box = obstacle(case, tick)
         return {} if box is None else {0: box}
@@ -90,47 +112,89 @@ def interval_free(traj, scene, begin, end):
 
 
 class Predictor:
-    """Least-squares constant velocity from the last second of observations."""
+    """Short constant-acceleration arc followed by tangential cruise."""
     def __init__(self):
-        self.samples = deque(maxlen=11)
+        self.samples = deque(maxlen=6)
         self.velocity = np.zeros(3)
+        self.acceleration = np.zeros(3)
+        self.arc = 0.
         self.box = None
 
+    @property
+    def moving(self):
+        return self.arc > 0. or self.velocity.any()
+
     def observe(self, tick, box):
-        self.box = box
-        if box is None:
+        if box is None or (self.samples and tick*DT <= self.samples[-1][0]):
             self.samples.clear()
-            self.velocity[:] = 0.
+        self.box = box
+        self.velocity = np.zeros(3)
+        self.acceleration = np.zeros(3)
+        self.arc = 0.
+        if box is None:
             return None
-        center, size = np.asarray(box[0]), np.asarray(box[1])
-        self.samples.append((tick*DT, center))
+        self.samples.append((tick*DT, np.array(box[0], float)))
         if len(self.samples) >= 2:
             t, points = zip(*self.samples)
-            delta = np.array(t)-np.mean(t)
-            self.velocity = delta@np.array(points)/(delta@delta)
+            dt = np.diff(t)
+            v = np.diff(points, axis=0)/dt[:, None]
+            self.velocity = v[-1].copy()
+            # Secants estimate velocity at interval midpoints. Only extrapolate
+            # acceleration when recent changes agree; abrupt stops reset to CV.
+            if len(v) >= 3 and np.linalg.norm(v[-1]) > 1e-6:
+                a = 2*np.diff(v, axis=0)/(dt[:-1]+dt[1:])[:, None]
+                mean = a.mean(axis=0)
+                norm = np.linalg.norm(mean)
+                if norm > 1e-5 and np.linalg.norm(a-mean, axis=1).max() < .2*norm:
+                    self.acceleration = mean
+                    self.velocity += .5*dt[-1]*mean
+                    self.arc = 2.
+                    # Do not predict a reversal during straight-line braking.
+                    dot = self.velocity@mean
+                    if dot < 0 and -dot >= .99*np.linalg.norm(self.velocity)*norm:
+                        self.arc = min(self.arc, -dot/norm**2)
             self.velocity[abs(self.velocity) < 1e-6] = 0.
-        offset = self.velocity*HORIZON
-        return ((center+offset/2).tolist(), (size+abs(offset)).tolist())
+        return self.sweep(0., HORIZON)
+
+    def offset(self, seconds):
+        t = np.asarray(seconds)[..., None]
+        if not self.arc:
+            return t*self.velocity
+        u = np.minimum(t, self.arc)
+        return t*self.velocity+u*(t-.5*u)*self.acceleration
+
+    def sweep(self, begin, end):
+        center, size = self.box
+        first, last = self.offset(begin), self.offset(end)
+        low, high = np.minimum(first, last), np.maximum(first, last)
+        if self.arc > begin:
+            # Include each axis extremum even if it lies between observations.
+            a = self.acceleration
+            roots = np.divide(-self.velocity, a, out=np.zeros(3), where=a != 0.)
+            u = np.clip(roots, begin, min(self.arc, end))
+            peak = u*(self.velocity+.5*u*a)
+            low, high = np.minimum(low, peak), np.maximum(high, peak)
+        return ((center+(low+high)/2).tolist(), (size+(high-low)).tolist())
 
     def forecast(self, seconds):
         snapshot = Predictor()
-        snapshot.velocity = self.velocity.copy()
+        snapshot.velocity = self.velocity+min(seconds, self.arc)*self.acceleration
+        snapshot.velocity[abs(snapshot.velocity) < 1e-10] = 0.
+        snapshot.arc = max(0., self.arc-seconds)
+        if snapshot.arc:
+            snapshot.acceleration = self.acceleration.copy()
         if self.box is not None:
             center, size = self.box
-            snapshot.box = (np.asarray(center)+seconds*self.velocity, size)
+            snapshot.box = (center+self.offset(seconds), np.array(size))
         return snapshot
 
     def clear(self, traj, begin, end, half, rolling=True):
-        """Check relative Bernstein hulls against the inflated moving box.
-
-        Linear translation is exact at equally spaced Bernstein control indices.
-        Static measurements cover the remaining trajectory, moving ones roll.
-        """
+        """Subtract exact degree-elevated obstacle motion on each time interval."""
         if self.box is None:
             return True
         center, size = self.box
         extent = np.asarray(size)/2+half
-        if rolling and self.velocity.any():
+        if rolling and self.moving:
             end = min(end, begin+HORIZON)
         for c, t, dt in zip(traj.control_points, traj.times, traj.durations):
             lo, hi = max(0., (begin-t)/dt), min(1., (end-t)/dt)
@@ -138,8 +202,22 @@ class Predictor:
                 continue
             times = t-begin+np.linspace(0., dt, len(c))
             relative = c-center-times[:, None]*self.velocity
-            if not separated(relative, extent, lo, hi):
-                return False
+            if not self.arc:
+                if not separated(relative, extent, lo, hi):
+                    return False
+                continue
+            split = (begin+self.arc-t)/dt
+            if lo < split:
+                # Bernstein coefficients of (t0 + dt*u)^2 are not samples.
+                u = np.linspace(0., 1., len(c))
+                square = times**2-dt**2*u*(1-u)/(len(c)-2)
+                arc = relative-.5*square[:, None]*self.acceleration
+                if not separated(arc, extent, lo, min(hi, split)):
+                    return False
+            if hi > split:
+                cruise = relative-self.arc*(times[:, None]-.5*self.arc)*self.acceleration
+                if not separated(cruise, extent, max(lo, split), hi):
+                    return False
         return True
 
 
@@ -201,7 +279,7 @@ class Simulation:
         acceleration = self.current.derivative(self.join, 2)
         predictions = {key: p.forecast(LEAD_TICKS*DT if moving else 0.)
                        for key, p in self.tracks.items()}
-        dynamic = any(p.velocity.any() for p in predictions.values())
+        dynamic = any(p.moving for p in predictions.values())
         threat = self.threat
         tr, join = self.current, self.join
         boxes = self.reserved.copy()
@@ -211,7 +289,7 @@ class Simulation:
             try:
                 scene = self.base
                 for key, box in boxes.items():
-                    if not predictions[key].velocity.any():
+                    if not predictions[key].moving:
                         # A wall spanning both transverse axes separates the
                         # whole bounded workspace. No random search can cross.
                         center, size = map(np.asarray, box)
@@ -246,17 +324,21 @@ class Simulation:
     def stop_interval_clear(self, start, spent, delay):
         # Bound each portion of the braking curve against the box swept
         # during that same time interval, including any handover delay.
+        def check(p, t, end):
+            sweep = Predictor()
+            sweep.box = p.sweep(delay+t-spent, delay+end-spent)
+            if sweep.clear(self.current, start+braking_progress(t),
+                           start+braking_progress(end), self.half):
+                return True
+            # Refine overlapping swept boxes only. Both halves must clear.
+            if not p.moving or end-t <= .05:
+                return False
+            mid = (t+end)/2
+            return check(p, t, mid) and check(p, mid, end)
+
         for p in self.tracks.values():
-            center, size = map(np.asarray, p.box)
-            step = .25 if p.velocity.any() else BRAKE
-            for t in np.arange(spent, BRAKE, step):
-                end = min(t+step, BRAKE)
-                sweep = Predictor()
-                sweep.box = (center+p.velocity*(delay+(t+end)/2-spent),
-                             size+abs(p.velocity)*(end-t))
-                if not sweep.clear(self.current, start+braking_progress(t),
-                                   start+braking_progress(end), self.half):
-                    return False
+            if not check(p, spent, BRAKE):
+                return False
         return True
 
     def clear(self, tr, begin, end, half):

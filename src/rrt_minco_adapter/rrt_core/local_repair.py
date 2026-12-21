@@ -54,7 +54,7 @@ def joint_trials(knots, durations, prediction, half, scale, sharp):
         return
     t = np.r_[0., np.cumsum(durations)]
     center, size = prediction.box
-    relative = knots-center-t[:, None]*prediction.velocity
+    relative = knots-center-prediction.offset(t)
     gaps = abs(relative)-np.asarray(size)/2-half
     j = 1+np.argmin(gaps[1:-1].max(axis=1))
     # Move the time of closest approach in both directions. Keep positive
@@ -80,7 +80,7 @@ def joint_trials(knots, durations, prediction, half, scale, sharp):
                 dt[1:] += fraction*transfer*durations[1:]/durations[1:].sum()
                 yield smooth, np.maximum(dt, lengths/.2)
     for delta in (-shift, shift):
-        moved = smooth+delta*taper[:, None]*prediction.velocity
+        moved = smooth+prediction.offset(t+delta*taper)-prediction.offset(t)
         for points in (smooth, moved):
             lengths = np.linalg.norm(np.diff(points, axis=0), axis=1)
             yield points, np.maximum(durations+delta*weights, lengths/.2)
@@ -98,7 +98,7 @@ def motion_cost(candidate, reference, tracks, half):
     risk = 0.
     for p in tracks:
         center, size = p.box
-        rel = candidate.points-center-times[:, None]*p.velocity
+        rel = candidate.points-center-p.offset(times)
         gap = (abs(rel)-np.asarray(size)/2-half).max(axis=1)
         risk += max(0., .1-gap.min())**2
     # Spatial distance to the old path, independent of its time parameter.
@@ -119,7 +119,7 @@ def repair(tr, join, scene, prediction, half, seed, others=()):
     times = np.arange(join, tr.total_time, .2)
     positions = np.array([tr.derivative(t) for t in times])
     center, size = prediction.box
-    relative = positions-center-(times-join)[:, None]*prediction.velocity
+    relative = positions-center-prediction.offset(times-join)
     margin = (abs(relative)-np.asarray(size)/2-half).max(axis=1)
     hits = times[margin <= .05]
     if not len(hits):
@@ -127,7 +127,7 @@ def repair(tr, join, scene, prediction, half, seed, others=()):
     indices = np.flatnonzero(np.asarray(tr.times) > hits[-1]+1.)
     if not len(indices):
         return None
-    dynamic = prediction.velocity.any()
+    dynamic = prediction.moving
     encounter = times[margin.argmin()]-join
     best, best_cost = None, (True, np.inf)
     routes = []
@@ -186,10 +186,10 @@ def repair(tr, join, scene, prediction, half, seed, others=()):
         # Search a crossing route first for a moving box. Its actual passage
         # time must clear the prediction. Also search spatial detours.
         crossing = dynamic and attempt in (0, 3)
-        box = (np.asarray(center)+prediction.velocity*(encounter+2.*attempt), size)
+        box = (np.asarray(center)+prediction.offset(encounter+2.*attempt), size)
         local = scene if crossing else scene.with_box(box)
         for other in others:
-            if not other.velocity.any() or not crossing:
+            if not other.moving or not crossing:
                 local = local.with_box(other.forecast(min(encounter, 12.)).box)
         try:
             # Shortcuts repeatedly check identical edges in this immutable snapshot.

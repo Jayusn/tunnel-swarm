@@ -15,7 +15,7 @@ from std_srvs.srv import Empty, EmptyResponse
 from visualization_msgs.msg import Marker, MarkerArray
 
 sys.path.insert(0, str(Path(rospkg.RosPack().get_path('rrt_minco_adapter'))/'rrt_core'))
-from online_sim import DT, Simulation, observations
+from online_sim import DT, HORIZON, Simulation, observations
 from local_repair import peak_curvature
 
 FRAME = 'rrt_sim_map'
@@ -63,7 +63,9 @@ def view(s):
                               (.15,.15,.035), (.03,.45,1.,1.)))
     for key in range(3):
         track = s.tracks.get(key)
-        sweep = s.reserved[key] if track and track.velocity.any() else None
+        sweep = s.reserved[key] if track and track.moving else None
+        future = track.box[0]+track.offset(np.linspace(0., HORIZON, 61)) if sweep else []
+        objects.append(line(30+key, future, .025, (.04, .25, .85)))
         for i, box in enumerate((s.visible.get(key), sweep)):
             center, size = box or ((0,0,0), (1,1,1))
             m = marker(20+2*key+i, Marker.CUBE, center, size, (1.,.33,.01,.85 if i == 0 else .16))
@@ -74,7 +76,8 @@ def view(s):
     status.text = '%s   |   %s   |   %.1f s   |   Z %.2f m\nReplans %d   |   Switched %d' % (
         s.case.upper(), s.phase, DT*s.tick, pos[2], s.attempts, s.switches)
     if s.tracks:
-        status.text += '\n'+'   '.join('#%d %.2f m/s' % (key, np.linalg.norm(p.velocity))
+        status.text += '\n'+'   '.join('#%d %.2f m/s %s' % (key, np.linalg.norm(p.velocity),
+                                                                  'CA' if p.arc else 'CV')
                                        for key, p in s.tracks.items())
     if s.phase == 'REPLAN':
         status.text += '\nTrigger #%d   %.1f s' % (s.threat, s.window)
@@ -148,7 +151,8 @@ def main():
         if changed or s.phase not in ('GOAL', 'CONFLICT', 'HOLD'):
             display.publish(view(s))
         rate.sleep()
-        waiting_for_removal = s.case in ('remove', 'moving', 'multi', 'successive') and bool(s.reserved)
+        waiting_for_removal = s.case in ('remove', 'moving', 'multi', 'successive',
+                                                       'accelerate', 'stop', 'turn', 'variable') and bool(s.reserved)
         if s.phase not in ('GOAL', 'CONFLICT', 'HOLD') or waiting_for_removal:
             s.advance()
 

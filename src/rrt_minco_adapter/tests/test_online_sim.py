@@ -321,3 +321,61 @@ class OnlineTests(unittest.TestCase):
             self.assertAlmostEqual(base, 72./duration**5)
             risk.append(motion_cost(tr, ref, (p,), np.zeros(3))-base)
         self.assertGreater(risk[0], risk[1])
+
+    def test_accelerating_forecast_and_handover_share_one_clock(self):
+        p = Predictor()
+        v, a = np.array([.1, 0., 0.]), np.array([.02, .01, 0.])
+        for tick in range(6):
+            t = tick*DT
+            p.observe(tick, (t*v+.5*t*t*a, [.2]*3))
+        np.testing.assert_allclose(p.acceleration, a, atol=1e-10)
+        np.testing.assert_allclose(p.velocity, v+.5*a)
+        np.testing.assert_allclose(p.offset(1.), v+a)
+        np.testing.assert_allclose(p.offset(5.)-p.offset(2.), 3*(v+2.5*a))
+        for lead in (1.4, 2., 3.):
+            q = p.forecast(lead)
+            for future in (.1, 1., 5.):
+                np.testing.assert_allclose(q.box[0]+q.offset(future),
+                                           p.box[0]+p.offset(lead+future))
+        p.observe(6, None)
+        self.assertFalse(p.moving)
+        self.assertTrue(q.moving)
+
+    def test_braking_and_abrupt_stop_do_not_predict_reversal(self):
+        p = Predictor()
+        for tick in range(6):
+            t = tick*DT
+            p.observe(tick, ([t-.5*t*t, 0., 0.], [.2]*3))
+        np.testing.assert_allclose(p.forecast(12.).box[0], [.5,0.,0.])
+        self.assertFalse(p.forecast(1.).moving)
+        p.observe(6, p.box)
+        self.assertFalse(p.moving)
+        p.observe(7, ([.375,.01,0.], [.2]*3))
+        np.testing.assert_allclose(p.velocity, [0.,.1,0.])
+        self.assertEqual(p.arc, 0.)
+
+    def test_arc_interior_extremum_and_cruise_collision(self):
+        from types import SimpleNamespace
+        p = Predictor()
+        p.box = ([0.,0.,0.], [.02]*3)
+        p.velocity = np.array([1.,1.,0.])
+        p.acceleration = np.array([-1.,0.,0.])
+        p.arc = 2.
+        center, size = p.sweep(0., 2.)
+        self.assertAlmostEqual(center[0]+size[0]/2, .51)
+        for t in (1., 2., 3.):
+            tr = SimpleNamespace(times=[0.], durations=[4.],
+                                 control_points=[np.tile(p.offset(t), (6,1))])
+            self.assertFalse(p.clear(tr, 0., 4., np.zeros(3)))
+            self.assertTrue(p.clear(tr, 0., t-.1, np.zeros(3)))
+
+    def test_curving_track_forecast_improves_on_constant_velocity(self):
+        from online_sim import observations
+        p = Predictor()
+        for tick in range(140, 146):
+            p.observe(tick, observations('turn', tick)[2])
+        self.assertGreater(p.arc, 0.)
+        truth = np.array(observations('turn', 159)[2][0])
+        linear = p.box[0]+1.4*p.velocity
+        self.assertLess(np.linalg.norm(p.forecast(1.4).box[0]-truth),
+                        np.linalg.norm(linear-truth))
