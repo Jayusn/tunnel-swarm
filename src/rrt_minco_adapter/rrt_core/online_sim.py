@@ -4,10 +4,11 @@ from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 import numpy as np
 from local_repair import repair
+from random_obstacles import RandomObstacles, RANDOM_CASES
 from preview_3d import VoxelScene, plan_trajectory
 
 SCENARIOS = ('clear', 'box', 'low', 'blocked', 'remove', 'moving', 'multi', 'successive',
-             'accelerate', 'stop', 'turn', 'variable')
+             'accelerate', 'stop', 'turn', 'variable') + RANDOM_CASES
 DT = .1
 BRAKE = 3.
 LEAD_TICKS = 14
@@ -236,7 +237,8 @@ def separated(c, extent, lo=0., hi=1., depth=0):
 
 
 class Simulation:
-    def __init__(self, data, case, seed=7):
+    def __init__(self, data, case, seed=7, obstacle_seed=42, obstacle_count=3):
+        self.obstacle_seed, self.obstacle_count = obstacle_seed, obstacle_count
         if case not in SCENARIOS:
             raise ValueError('Unknown scenario: '+case)
         self.data, self.case, self.seed = data, case, seed
@@ -259,6 +261,9 @@ class Simulation:
     def reset(self):
         if getattr(self, 'pending', None) is not None:
             self.pending.cancel()
+        self.random_world = (RandomObstacles(self.case, self.obstacle_seed, self.obstacle_count,
+                                             self.base, self.initial, DT)
+                             if self.case in RANDOM_CASES else None)
         self.current = self.initial
         self.pending = None
         self.visible, self.reserved, self.tracks = {}, {}, {}
@@ -404,11 +409,16 @@ class Simulation:
         self.switches += 1
         return True
 
+    def frame(self, tick):
+        if self.random_world is not None:
+            return self.random_world.frame(tick)
+        return observations(self.case, tick)
+
     def advance(self):
         if self.phase in ('GOAL', 'CONFLICT'):
             return
         old = self.visible
-        self.visible = observations(self.case, self.tick)
+        self.visible = self.frame(self.tick)
         self.tracks = {key: self.tracks[key] if key in self.tracks else Predictor()
                        for key in self.visible}
         self.reserved = {key: self.tracks[key].observe(self.tick, box)

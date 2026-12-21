@@ -2,8 +2,12 @@
   <arg name="map_file" default="$(env HOME)/rrt_maps/site.json"/>
   <arg name="scenario" default="box"/>
   <arg name="seed" default="7"/>
+  <arg name="obstacle_seed" default="42"/>
+  <arg name="obstacle_count" default="3"/>
   <arg name="rviz" default="true"/>
   <node pkg="rrt_minco_adapter" type="online_rrt_sim.py" name="rrt_online_sim" required="true" output="screen">
+    <param name="obstacle_seed" value="$(arg obstacle_seed)" type="int"/>
+    <param name="obstacle_count" value="$(arg obstacle_count)" type="int"/>
     <env name="OPENBLAS_NUM_THREADS" value="1"/>
     <param name="map_file" value="$(arg map_file)"/>
     <param name="scenario" value="$(arg scenario)" type="str"/>

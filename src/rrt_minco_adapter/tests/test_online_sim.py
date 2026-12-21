@@ -379,3 +379,41 @@ class OnlineTests(unittest.TestCase):
         linear = p.box[0]+1.4*p.velocity
         self.assertLess(np.linalg.norm(p.forecast(1.4).box[0]-truth),
                         np.linalg.norm(linear-truth))
+
+    def test_seeded_random_walks_stay_in_free_space(self):
+        from random_obstacles import RandomObstacles
+        sim = Simulation(self.data, 'random_multi', obstacle_seed=19, obstacle_count=5)
+        self.addCleanup(sim.pool.shutdown)
+        world = sim.random_world
+        prior = None
+        for tick in range(400):
+            frame = world.frame(tick)
+            self.assertEqual(len(frame), 5)
+            for k, (point, size) in frame.items():
+                self.assertEqual(size, [.2, .2, .8])
+                self.assertTrue(world.world.free(point, point))
+                if prior is not None:
+                    self.assertLessEqual(np.linalg.norm(np.subtract(point, prior[k][0])), .3*DT)
+                for j in range(k):
+                    self.assertTrue(np.any(abs(np.subtract(point, frame[j][0])) > size))
+            prior = frame
+        sim.seed += 1
+        sim.reset()
+        self.assertEqual(sim.random_world.frame(399), prior)
+        self.assertEqual(sim.random_world.frames, world.frames)
+        other = RandomObstacles('random_multi', 20, 5, sim.base, sim.initial, DT)
+        self.assertNotEqual(other.frame(0), world.frame(0))
+        with self.assertRaises(ValueError):
+            RandomObstacles('random_multi', 1, 6, sim.base, sim.initial, DT)
+
+    def test_random_cross_intersects_reference_and_respects_walls(self):
+        sim = Simulation(self.data, 'random_cross', obstacle_seed=42)
+        self.addCleanup(sim.pool.shutdown)
+        world = sim.random_world
+        a, b, start, end = world.segments[0]
+        mid = (start+end)//2
+        self.assertTrue(world.world.free(a, b))
+        xy = world.frame(mid)[0][0][:2]
+        self.assertLessEqual(np.linalg.norm(xy-sim.initial.derivative(mid*DT)[:2]), .011)
+        self.assertFalse(world.free(0, np.array([-1.8,-1.5,.4]), np.array([-1.1,-1.5,.4])))
+        self.assertFalse(world.free(0, np.array([5.,2.,.4]), np.array([5.99,2.,.4])))
