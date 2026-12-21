@@ -3,7 +3,7 @@ import time
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 import numpy as np
-from local_repair import repair, hover_escape
+from local_repair import repair
 from random_obstacles import RandomObstacles, RANDOM_CASES
 from preview_3d import VoxelScene, plan_trajectory
 
@@ -12,7 +12,6 @@ SCENARIOS = ('clear', 'box', 'low', 'blocked', 'remove', 'moving', 'multi', 'suc
 DT = .1
 BRAKE = 3.
 WAIT_LOOKAHEAD = .5
-ESCAPE_LOOKAHEAD = 3.
 LEAD_TICKS = 14
 HORIZON = 12.
 REPLAN_WINDOW = 9.  # Nominal trigger at 0.2 m/s with a stationary obstacle.
@@ -278,7 +277,6 @@ class Simulation:
         self.peak_obstacle_speed = 0.
         self.brakes = 0
         self.events = []
-        self.escapes = 0
 
     def request(self, moving):
         self.attempts += 1
@@ -291,7 +289,6 @@ class Simulation:
         dynamic = any(p.moving for p in predictions.values())
         threat = self.threat
         tr, join = self.current, self.join
-        goal = self.initial.derivative(self.initial.total_time)
         boxes = self.reserved.copy()
 
         def compute():
@@ -305,6 +302,7 @@ class Simulation:
                         center, size = map(np.asarray, box)
                         extent = size/2+self.half
                         spans = (center-extent <= scene.low) & (center+extent >= scene.high)
+                        goal = tr.derivative(tr.total_time)
                         opposite = (point-center)*(goal-center) < 0
                         if any(opposite[k] and np.delete(spans, k).all() for k in range(3)):
                             raise ValueError('Obstacle spans workspace')
@@ -323,11 +321,11 @@ class Simulation:
                 return None, time.monotonic()-start, str(error)
         self.pending = self.pool.submit(compute)
 
-    def wait_clear(self, point, delay=0., horizon=WAIT_LOOKAHEAD):
+    def wait_clear(self, point, delay=0.):
         # The vehicle is stationary. Recheck the entire short waiting interval
         # against each swept box, including motion between observation ticks.
         for p in self.tracks.values():
-            center, size = p.sweep(delay, delay+horizon)
+            center, size = p.sweep(delay, delay+WAIT_LOOKAHEAD)
             if np.all(abs(point-center) <= np.asarray(size)/2+self.half):
                 return False
         return True
@@ -454,38 +452,6 @@ class Simulation:
         self.error = 'Rejected replacement(s): '+', '.join(rejected)
         return False
 
-    def hover_step(self, changed):
-        point = self.current.derivative(self.elapsed)
-        threatened = not self.wait_clear(point, horizon=ESCAPE_LOOKAHEAD)
-        if self.phase == 'HOLD' and changed and not threatened:
-            self.request(False)
-            self.phase = 'WAIT'
-        # Prefer a ready, validated route all the way to the mission goal.
-        if self.phase == 'WAIT' and self.pending.done() and self.wait_clear(point):
-            if self.accept(False):
-                return
-            self.phase = 'HOLD'
-        if threatened:
-            began = time.monotonic()
-            escape = hover_escape(point, self.base, list(self.tracks.values()), self.half, self.seed)
-            elapsed = time.monotonic()-began
-            self.costs.append(elapsed)
-            self.attempts += 1
-            if escape is not None:
-                if self.pending:
-                    self.pending.cancel()
-                    self.pending = None
-                self.current, self.elapsed, self.phase = escape, 0., 'ESCAPE'
-                self.error = ''
-                self.escapes += 1
-                self.event('Leaving threatened hover')
-                self.events[-1].update(escape.rejoin, solve_ms=elapsed*1000, duration_s=escape.total_time)
-                return
-            if not self.wait_clear(point):
-                self.conflict_stop((self.error+'; ' if self.error else '')+
-                                   'Waiting point threatened; no certified escape')
-                return
-
     def frame(self, tick):
         if self.random_world is not None:
             return self.random_world.frame(tick)
@@ -524,9 +490,6 @@ class Simulation:
                 self.brake('Approach to handover obstructed')
             elif self.brake_duration(self.join) is None:
                 self.brake('Braking reserve lost at future handover')
-        elif self.phase == 'ESCAPE':
-            if not clear(tr, self.elapsed, tr.total_time, self.half):
-                self.brake('Escape route obstructed')
         elif self.phase == 'BRAKE':
             spent = (self.tick-self.brake_tick)*DT
             if not self.stop_interval_clear(self.brake_start, spent, 0., self.brake_time):
@@ -534,24 +497,22 @@ class Simulation:
                 return
         if self.phase == 'CONFLICT':
             return
-        hovering = self.phase in ('WAIT', 'HOLD')
         if self.phase == 'BRAKE':
             spent = (self.tick-self.brake_tick+1)*DT
             self.elapsed = self.brake_start+braking_progress(spent, self.brake_time)
             if spent >= self.brake_time:
                 self.phase = 'WAIT' if self.pending else 'HOLD'
-        elif hovering:
-            self.hover_step(changed)
-            if self.phase == 'CONFLICT':
+        elif self.phase in ('WAIT', 'HOLD'):
+            if not self.wait_clear(tr.derivative(self.elapsed)):
+                self.conflict_stop((self.error+'; ' if self.error else '')+'Waiting point threatened')
                 return
-        if self.phase == 'ESCAPE':
-            self.elapsed = min(self.elapsed+DT, self.current.total_time)
-            if self.elapsed >= self.current.total_time:
-                self.stop = self.elapsed
-                self.event('Escape complete; replanning to original goal')
+            if self.phase == 'HOLD' and changed:
                 self.request(False)
                 self.phase = 'WAIT'
-        elif not hovering and self.phase in ('TRACK', 'REPLAN'):
+            if self.phase == 'WAIT' and self.pending.done():
+                if not self.accept(False):
+                    self.phase = 'HOLD'
+        elif self.phase in ('TRACK', 'REPLAN'):
             self.elapsed = min(self.elapsed+DT, self.current.total_time)
             if self.elapsed >= self.current.total_time:
                 self.phase = 'GOAL'

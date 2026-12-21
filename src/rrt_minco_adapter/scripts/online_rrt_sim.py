@@ -53,7 +53,7 @@ def draw_map(data):
 def view(s):
     pos = s.trace[-1]
     objects = [line(1, s.initial.points, .045, (.95,.08,.06)),
-               line(2, s.current.points if s.switches or s.escapes else [], .055, (.02,.8,.18)),
+               line(2, s.current.points if s.switches else [], .055, (.02,.8,.18)),
                line(3, s.trace, .027, (.62,.05,.95))]
     for i, p in enumerate((s.trace[0], s.initial.points[-1])):
         objects.append(marker(4+i, Marker.SPHERE, p, (.17,)*3, (1.,.73,.04,1.)))
@@ -87,8 +87,6 @@ def view(s):
         status.text += '\nSTOP: '+s.error
     elif s.phase in ('HOLD', 'WAIT'):
         status.text += '\nHolding position, checking clearance'
-    elif s.phase == 'ESCAPE':
-        status.text += '\nLeaving threatened hover'
     elif s.phase == 'BRAKE':
         status.text += '\nBraking %.1f s' % s.brake_time
     elif s.handovers and s.handovers[-1]['backup_index']:
@@ -115,7 +113,7 @@ def summary(s):
     jerk = np.diff(points, n=3, axis=0)/DT**3
     return dict(scenario=s.case, phase=s.phase, sim_seconds=round(s.tick*DT, 2),
                 replans=s.attempts, switches=s.switches, planning_seconds=s.costs,
-                events=s.events, escapes=s.escapes, handovers=s.handovers, brakes=s.brakes, peak_obstacle_speed_mps=s.peak_obstacle_speed,
+                events=s.events, handovers=s.handovers, brakes=s.brakes, peak_obstacle_speed_mps=s.peak_obstacle_speed,
                 sampled_box_margin_m=float(margin) if np.isfinite(margin) else None,
                 length_m=float(np.linalg.norm(steps, axis=1).sum()),
                 sampled_peak_curvature=peak_curvature(points),
