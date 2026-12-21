@@ -12,6 +12,13 @@ BRAKE = 3.
 LEAD_TICKS = 14
 HORIZON = 12.
 REPLAN_WINDOW = 9.
+SIM_XY_CLEARANCE = .28  # Total centre-to-surface distance, before RRT padding.
+
+
+def simulation_scene(data):
+    scene = VoxelScene(data)
+    scene.half[:2] = SIM_XY_CLEARANCE + scene.resolution/2
+    return scene
 
 
 def obstacle(case, tick):
@@ -132,15 +139,15 @@ class Simulation:
         if case not in SCENARIOS:
             raise ValueError('Unknown scenario: '+case)
         self.data, self.case, self.seed = data, case, seed
-        self.base = VoxelScene(data)
+        self.base = simulation_scene(data)
         self.half = self.base.half-data['scene']['resolution']/2
-        self.initial = plan_trajectory(data, seed=seed)
+        self.initial = plan_trajectory(data, seed=seed, scene=self.base)
         # Before the clock starts, compare one more original full-map plan
         # if the first tree already went the long way around the site.
         direct = np.linalg.norm(self.initial.derivative(self.initial.total_time)-self.initial.derivative(0.))
         if self.initial.s[-1] > 1.3*direct:
             try:
-                alternative = plan_trajectory(data, seed=seed+1)
+                alternative = plan_trajectory(data, seed=seed+1, scene=self.base)
             except (ValueError, RuntimeError, np.linalg.LinAlgError):
                 alternative = None
             if alternative is not None and alternative.s[-1] < self.initial.s[-1]:
@@ -208,7 +215,7 @@ class Simulation:
             return False
         if self.reserved is None:
             return True
-        extra = VoxelScene(dict(scene=self.data['scene'],
+        extra = simulation_scene(dict(scene=self.data['scene'],
                                 voxels=voxelize(self.reserved, self.data['scene']['resolution'])))
         return interval_free(self.current, extra, begin, begin+BRAKE/2)
 
@@ -274,7 +281,7 @@ class Simulation:
                     self.brake()
         elif self.phase in ('HOLD', 'WAIT', 'BRAKE') and changed:
             if self.phase == 'BRAKE' and self.reserved is not None:
-                extra = VoxelScene(dict(scene=self.data['scene'],
+                extra = simulation_scene(dict(scene=self.data['scene'],
                     voxels=voxelize(self.reserved, self.data['scene']['resolution'])))
                 if not interval_free(tr, extra, self.elapsed, self.stop):
                     self.phase, self.error = 'CONFLICT', 'Stopping path obstructed'

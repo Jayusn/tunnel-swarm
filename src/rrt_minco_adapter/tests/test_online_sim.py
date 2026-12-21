@@ -16,6 +16,17 @@ class OnlineTests(unittest.TestCase):
         self.data = dict(scene=dict(bounds=[-2,6,-2,6], resolution=.1),
                          voxels=[[-1.5,-1.5,.1]])
 
+    def test_sim_clearance_and_search_padding(self):
+        from online_sim import simulation_scene
+        scene = simulation_scene(dict(self.data, voxels=[[0., -.375, .5], [0., .375, .5]]))
+        np.testing.assert_allclose(scene.half-.05, [.28, .28, .225])
+        search = scene.padded(.035)
+        np.testing.assert_allclose(search.half-.05, [.315, .315, .26])
+        # A 65 cm gap leaves 1 cm on either side of the search envelope.
+        self.assertTrue(search.free([-1., 0., .5], [1., 0., .5]))
+        self.assertFalse(search.free([-1., .02, .5], [1., .02, .5]))
+        self.assertGreater(VoxelScene(self.data).half[0], scene.half[0])
+
     def test_remaining_curve_ignores_passed_obstacle(self):
         sim = Simulation(self.data, 'clear')
         self.addCleanup(sim.pool.shutdown)
