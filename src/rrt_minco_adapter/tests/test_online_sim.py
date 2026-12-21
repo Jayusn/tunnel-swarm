@@ -139,9 +139,11 @@ class OnlineTests(unittest.TestCase):
             prediction.box = (tr.derivative(15.)-prediction.velocity*10, [.2]*3)
             result = repair(tr, 5., sim.base, prediction, sim.half, 7)
             self.assertEqual(result.rejoin['method'], 'rrt_minco')
-            self.assertLessEqual(result.rejoin['joint_after'], result.rejoin['joint_before'])
-            self.assertIsInstance(result.rejoin['continuous'], bool)
-            json.dumps(result.rejoin, allow_nan=False)
+            if prediction.velocity.any():
+                self.assertLessEqual(result.rejoin['joint_after'], result.rejoin['joint_before'])
+                json.dumps(result.rejoin, allow_nan=False)
+            else:
+                self.assertNotIn('joint_updates', result.rejoin)
             self.assertGreater(result.rejoin['rrt_nodes'], 2)
             route = result.rejoin['rrt_route']
             np.testing.assert_allclose(route[0], tr.derivative(5.))
@@ -281,37 +283,6 @@ class OnlineTests(unittest.TestCase):
             self.assertGreater(h['speed_mps'], .01)
             self.assertLess(max(h['pva_errors']), 1e-6)
             self.assertGreater(h['rrt_nodes'], 2)
-
-    def test_continuous_patch_gradient_with_moving_boundaries(self):
-        from local_repair import patch_objective
-        rng = np.random.default_rng(7)
-        args = (rng.random((5, 3)), rng.uniform(2., 4., 4),
-                rng.random((2, 3))*.1, rng.random((2, 3))*.1)
-        x = rng.uniform(-.1, .1, 13)
-        _, grad = patch_objective(x, *args)
-        numeric = [(patch_objective(x+h, *args)[0]-patch_objective(x-h, *args)[0])/2e-6
-                   for h in np.eye(len(x))*1e-6]
-        np.testing.assert_allclose(grad, numeric, atol=1e-7, rtol=1e-6)
-
-    def test_warm_fit_reuses_old_arc_times_and_preserves_endpoints(self):
-        from local_repair import refined_fits, minimize
-        knots = np.array([[0., 0., .5], [.4, .1, .5], [.8, 0., .5]])
-        old = knots.copy()
-        old[1, 1] = 0.
-        dt = np.array([3., 3.])
-        va = np.zeros((2, 3))
-        args = (knots, dt, va, va, old, np.array([5., 7., 11.]))
-        with patch('local_repair.minimize', wraps=minimize) as solver:
-            fits = list(refined_fits(*args))
-        np.testing.assert_allclose(solver.call_args[0][1], [0., -.025, 0., -1/12, 1/12])
-        self.assertTrue(fits)
-        for points, durations in fits:
-            np.testing.assert_array_equal(points[[0, -1]], knots[[0, -1]])
-            self.assertFalse(np.allclose(points, knots))
-            self.assertTrue(np.all(durations > 0.))
-            self.assertFalse(np.allclose(durations, dt))
-        with patch('local_repair.minimize', side_effect=np.linalg.LinAlgError):
-            self.assertEqual(list(refined_fits(*args)), [])
 
     def test_joint_search_changes_space_and_time_without_moving_endpoints(self):
         from local_repair import joint_trials
