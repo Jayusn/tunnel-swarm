@@ -115,3 +115,47 @@ class OnlineTests(unittest.TestCase):
                 patch('preview_3d.build_trajectory', return_value=curves[0]):
             self.assertIs(plan_trajectory(self.data, online=True, dynamic=True), curves[0])
             self.assertNotIn('sample_bounds', search.call_args.kwargs)
+
+    def test_local_time_and_space_repair_keep_original_suffix(self):
+        from local_repair import repair
+        sim = Simulation(self.data, 'clear')
+        self.addCleanup(sim.pool.shutdown)
+        tr = sim.initial
+        for velocity, method in (([.25,-.25,0.], 'retime'), ([0.,0.,0.], 'rrt_minco')):
+            prediction = Predictor()
+            prediction.velocity = np.array(velocity)
+            prediction.box = (tr.derivative(15.)-prediction.velocity*10, [.2]*3)
+            result = repair(tr, 5., sim.base, prediction, sim.half, 7)
+            self.assertEqual(result.rejoin['method'], method)
+            self.assertTrue(prediction.clear(result, 0., result.total_time, sim.half, rolling=False))
+            self.assertLessEqual(result.velocity_bound, .2)
+            self.assertLessEqual(result.acceleration_bound, .8)
+            self.assertLess(max(result.rejoin['rejoin_errors']), 1e-6)
+            for d in range(3):
+                np.testing.assert_allclose(result.derivative(0., d), tr.derivative(5., d), atol=1e-7)
+                for offset in (0., .7, 2.):
+                    np.testing.assert_allclose(result.derivative(result.rejoin['patch_s']+offset, d),
+                                               tr.derivative(result.rejoin['rejoin_s']+offset, d),
+                                               atol=1e-7)
+
+    def test_forecast_snapshot_and_shifted_suffix(self):
+        sim = Simulation(self.data, 'clear')
+        self.addCleanup(sim.pool.shutdown)
+        p = Predictor()
+        p.velocity = np.array([.4,-.4,0.])
+        p.box = (sim.initial.derivative(20.)-p.velocity*21.4, [.2]*3)
+        snapshot = p.forecast(1.4)
+        p.observe(10, None)
+        self.assertTrue(snapshot.clear(sim.initial, 0., 30., sim.half))
+        self.assertFalse(snapshot.clear(sim.initial, 0., 30., sim.half, rolling=False))
+
+    def test_overlay_reuses_tree_without_changing_static_map(self):
+        base = VoxelScene(self.data)
+        overlay = base.with_box(([1.,1.,.5], [.51,.51,.5]))
+        self.assertIs(overlay.tree, base.tree)
+        self.assertTrue(base.free([0,0,.5], [2,2,.5]))
+        self.assertFalse(overlay.free([0,0,.5], [2,2,.5]))
+        tiled = VoxelScene(dict(self.data, voxels=self.data['voxels']+overlay.extra.tolist()))
+        rng = np.random.default_rng(73)
+        for a, b in rng.uniform([0.,0.,.4], [2.,2.,1.2], (200,2,3)):
+            self.assertEqual(overlay.free(a,b), tiled.free(a,b))

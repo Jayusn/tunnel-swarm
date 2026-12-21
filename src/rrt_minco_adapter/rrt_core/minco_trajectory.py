@@ -77,12 +77,13 @@ def basis(u, derivative=0):
                      for k in range(6)])
 
 
-def coefficient_map(durations, moving_start=False):
+def coefficient_map(durations, moving_start=False, moving_end=False):
     """建立“途经点位置 -> 最小 jerk 多项式系数”的线性映射 M。
 
     N 段轨迹对应 N+1 个途经点，每段每个方向有 6 个未知系数。
     若 knots.shape=(N+1,D)，则 M @ knots 得到 (6N,D) 的系数。
     moving_start 时在途经点矩阵末尾追加初速度、初加速度两行（真实时间单位）。
+    moving_end 时再追加终点速度、加速度两行。
     给定途经点和时长后，下列边界、连续性方程就确定最小 jerk 轨迹。
     """
     durations = np.asarray(durations, dtype=float)
@@ -90,7 +91,7 @@ def coefficient_map(durations, moving_start=False):
         raise ValueError('MINCO durations must be positive and finite')
     n = len(durations)
     matrix = np.zeros((6*n, 6*n))
-    rhs = np.zeros((6*n, n+3 if moving_start else n+1))
+    rhs = np.zeros((6*n, n+1+2*int(moving_start)+2*int(moving_end)))
     row = 0
     # 起点 3 个方程：位置等于第一个途经点，速度=0，加速度=0（PVA 边界）。
     for d in range(3):
@@ -112,8 +113,9 @@ def coefficient_map(durations, moving_start=False):
     for d in range(3):
         matrix[row, -6:] = basis(1., d)/durations[-1]**d
         if d == 0: rhs[row, n] = 1.
+        elif moving_end: rhs[row, d-3] = 1.
         row += 1
-    # 上面最后 3 行是终点 PVA 约束：到达目标后速度、加速度都为零。
+    # 上面最后 3 行是终点 PVA 约束：默认终端速度、加速度都为零。
     # 方程为 matrix @ 系数 = rhs @ 途经点，所以映射 M = solve(matrix,rhs)。
     return solve(matrix, rhs)
 

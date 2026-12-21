@@ -3,6 +3,7 @@ import time
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 import numpy as np
+from local_repair import repair
 from preview_3d import VoxelScene, plan_trajectory
 
 SCENARIOS = ('clear', 'box', 'low', 'blocked', 'remove', 'moving')
@@ -82,7 +83,15 @@ class Predictor:
         offset = self.velocity*HORIZON
         return ((center+offset/2).tolist(), (size+abs(offset)).tolist())
 
-    def clear(self, traj, begin, end, half):
+    def forecast(self, seconds):
+        snapshot = Predictor()
+        snapshot.velocity = self.velocity.copy()
+        if self.box is not None:
+            center, size = self.box
+            snapshot.box = (np.asarray(center)+seconds*self.velocity, size)
+        return snapshot
+
+    def clear(self, traj, begin, end, half, rolling=True):
         """Check relative Bernstein hulls against the inflated moving box.
 
         Linear translation is exact at equally spaced Bernstein control indices.
@@ -92,7 +101,7 @@ class Predictor:
             return True
         center, size = self.box
         extent = np.asarray(size)/2+half
-        if self.velocity.any():
+        if rolling and self.velocity.any():
             end = min(end, begin+HORIZON)
         for c, t, dt in zip(traj.control_points, traj.times, traj.durations):
             lo, hi = max(0., (begin-t)/dt), min(1., (end-t)/dt)
@@ -160,19 +169,34 @@ class Simulation:
         point = tuple(self.current.derivative(self.join))
         velocity = self.current.derivative(self.join, 1)
         acceleration = self.current.derivative(self.join, 2)
+        prediction = self.predictor.forecast(LEAD_TICKS*DT if moving else 0.)
+        dynamic = bool(prediction.velocity.any())
+        tr, join = self.current, self.join
         box = self.reserved
-        dynamic = bool(self.predictor.velocity.any())
 
         def compute():
             start = time.monotonic()
             try:
-                data = self.data
+                scene = self.base
                 if box is not None:
-                    pts = voxelize(box, data['scene']['resolution'])
-                    data = dict(data, voxels=data['voxels']+pts.tolist())
-                result = plan_trajectory(data, seed=self.seed, start=point, online=True,
+                    if not dynamic:
+                        # A wall spanning both transverse axes separates the
+                        # whole bounded workspace. No random search can cross.
+                        center, size = map(np.asarray, box)
+                        extent = size/2+self.half
+                        spans = (center-extent <= scene.low) & (center+extent >= scene.high)
+                        goal = tr.derivative(tr.total_time)
+                        opposite = (point-center)*(goal-center) < 0
+                        if any(opposite[k] and np.delete(spans, k).all() for k in range(3)):
+                            raise ValueError('Obstacle spans workspace')
+                    if moving:
+                        result = repair(tr, join, scene, prediction, self.half, self.seed)
+                        if result is not None:
+                            return result, time.monotonic()-start, ''
+                    scene = scene.with_box(box)
+                result = plan_trajectory(self.data, seed=self.seed, start=point, online=True,
                                          initial_va=(velocity, acceleration) if moving else None,
-                                         dynamic=dynamic)
+                                         dynamic=dynamic, scene=scene)
                 return result, time.monotonic()-start, ''
             except (ValueError, RuntimeError, np.linalg.LinAlgError) as error:
                 return None, time.monotonic()-start, str(error)
@@ -216,7 +240,7 @@ class Simulation:
             self.error = 'Rejected stale or discontinuous replacement'
             return False
         self.handovers.append(dict(time_s=self.tick*DT, speed_mps=float(np.linalg.norm(new.derivative(0,1))),
-                                   pva_errors=list(map(float, errors))))
+                                   pva_errors=list(map(float, errors)), **getattr(new, "rejoin", {})))
         self.current, self.elapsed, self.phase = new, 0., 'TRACK'
         self.switches += 1
         return True
@@ -231,8 +255,11 @@ class Simulation:
         changed = old != self.visible
         clear = self.predictor.clear
         tr = self.current
-        if self.phase == 'TRACK' and (changed or self.predictor.velocity.any()):
-            if not clear(tr, self.elapsed, tr.total_time, self.half):
+        if self.phase == 'TRACK' and (changed or len(self.predictor.samples) == 2 or self.predictor.velocity.any()):
+            # One frame cannot distinguish a distant static obstruction from
+            # a crossing one. Check the near horizon immediately, then use CV.
+            end = self.elapsed+HORIZON if len(self.predictor.samples) == 1 else tr.total_time
+            if not clear(tr, self.elapsed, end, self.half):
                 join = self.elapsed+LEAD_TICKS*DT
                 if clear(tr, self.elapsed, join, self.half) and self.brake_clear(join):
                     self.request(True)
