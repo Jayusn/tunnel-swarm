@@ -1,7 +1,30 @@
 """Fixed-waypoint MINCO-S3 refit preserving physical derivatives at handover."""
 import numpy as np
 from minco_trajectory import (MincoTrajectory, coefficient_map, bernstein_map,
-                              piece_norm_bounds, basis)
+                              basis)
+
+
+def subdivision_matrix(n):
+    """Precompute four midpoint subdivisions of the Bernstein basis."""
+    parts = np.eye(n)[None, :, :]
+    for _ in range(4):
+        left, right = [parts[:, 0]], [parts[:, -1]]
+        while parts.shape[1] > 1:
+            parts = (parts[:, :-1]+parts[:, 1:])*.5
+            left.append(parts[:, 0])
+            right.append(parts[:, -1])
+        parts = np.concatenate((np.stack(left, axis=1), np.stack(right[::-1], axis=1)))
+    return parts.reshape(-1, n)
+
+
+_SUBDIVIDE = {n: subdivision_matrix(n) for n in (4, 5)}
+_SAMPLES = np.array([basis(u) for u in np.linspace(0, 1, 32)])
+
+
+def derivative_bounds(controls):
+    refined = _SUBDIVIDE[controls.shape[1]] @ controls
+    padding = 64*np.finfo(float).eps*np.maximum(1., np.abs(controls).max(axis=(1, 2)))
+    return np.linalg.norm(refined, axis=2).max(axis=1)+padding
 
 
 class MovingTrajectory:
@@ -25,9 +48,9 @@ class MovingTrajectory:
                     continue
                 v = 5*np.diff(controls, axis=1)/dt[:, None, None]
                 a = 4*np.diff(v, axis=1)/dt[:, None, None]
-                speeds = piece_norm_bounds(v)
-                climb = piece_norm_bounds(v[:, :, 2:])
-                accel = piece_norm_bounds(a)
+                speeds = derivative_bounds(v)
+                climb = derivative_bounds(v[:, :, 2:])
+                accel = derivative_bounds(a)
                 need = np.maximum.reduce((speeds/.2, climb/scene.vertical_limit, np.sqrt(accel/.8)))
                 if need.max() > 1.:
                     # Increase only overloaded spans, preserving timing elsewhere.
@@ -41,8 +64,7 @@ class MovingTrajectory:
                 self.durations = dt
                 self.times = np.r_[0., np.cumsum(dt)]
                 self.total_time = self.times[-1]
-                samples = np.array([basis(u) for u in np.linspace(0, 1, 32)])
-                self.points = (samples@coeff).reshape(-1, 3)
+                self.points = (_SAMPLES@coeff).reshape(-1, 3)
                 return
         raise ValueError('No certified moving-start MINCO timing')
 
@@ -60,8 +82,7 @@ def splice(patch, original, index):
         setattr(patch, attr, np.concatenate((getattr(patch, attr), getattr(original, attr)[index:])))
     patch.times = np.r_[0., np.cumsum(patch.durations)]
     patch.total_time = patch.times[-1]
-    samples = np.array([basis(u) for u in np.linspace(0, 1, 32)])
-    patch.points = (samples@patch.coefficients).reshape(-1, 3)
+    patch.points = (_SAMPLES@patch.coefficients).reshape(-1, 3)
     patch.velocity_bound = max(patch.velocity_bound, original.velocity_bound)
     patch.acceleration_bound = max(patch.acceleration_bound, original.acceleration_bound)
     return patch

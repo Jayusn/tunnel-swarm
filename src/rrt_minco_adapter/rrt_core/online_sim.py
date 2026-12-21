@@ -6,12 +6,12 @@ import numpy as np
 from local_repair import repair
 from preview_3d import VoxelScene, plan_trajectory
 
-SCENARIOS = ('clear', 'box', 'low', 'blocked', 'remove', 'moving')
+SCENARIOS = ('clear', 'box', 'low', 'blocked', 'remove', 'moving', 'multi', 'successive')
 DT = .1
 BRAKE = 3.
 LEAD_TICKS = 14
 HORIZON = 12.
-REPLAN_WINDOW = 9.
+REPLAN_WINDOW = 9.  # Nominal trigger at 0.2 m/s with a stationary obstacle.
 SIM_XY_CLEARANCE = .28  # Total centre-to-surface distance, before RRT padding.
 
 
@@ -36,11 +36,34 @@ def obstacle(case, tick):
     return ([2.15, y, height/2], [width, width, height])
 
 
-def voxelize(box, resolution):
-    center, size = map(np.asarray, box)
-    count = np.ceil(size/resolution).astype(int)
-    grid = np.indices(count).reshape(3, -1).T
-    return center+(grid-(count-1)/2)*resolution
+def observations(case, tick):
+    """Ideal sensor with stable object IDs. Only this frame reaches the planner."""
+    if case not in ('multi', 'successive'):
+        box = obstacle(case, tick)
+        return {} if box is None else {0: box}
+    boxes = {}
+    if 30 <= tick < 260:
+        # Two alternative passages through the saved map.
+        for key, x, y in ((0, 1.06, 2.32), (1, 2.04, 1.42)):
+            dx = (tick-150)*DT*.065 if case == 'multi' else 0.
+            boxes[key] = ([x+dx, y, .4], [.2, .2, .8])
+    if (80 if case == 'multi' else 205) <= tick < 450:
+        dy = (tick-300)*DT*.055 if case == 'multi' else 0.
+        boxes[2] = ([3.42, 3.58-dy, .4], [.2, .2, .8])
+    return boxes
+
+
+def trigger_window(velocity, obstacle_velocity):
+    # Keep the handover and braking time. Scale the remaining lookahead
+    # with vehicle speed and relative speed, capped by prediction validity.
+    reserve = LEAD_TICKS*DT+BRAKE
+    speed = (np.linalg.norm(velocity)+np.linalg.norm(velocity-obstacle_velocity))/2
+    return min(HORIZON, reserve+(REPLAN_WINDOW-reserve)*speed/.2)
+
+
+def braking_progress(seconds):
+    u = min(1., seconds/BRAKE)
+    return BRAKE*(u-u**3+.5*u**4)
 
 
 def interval_free(traj, scene, begin, end):
@@ -159,8 +182,9 @@ class Simulation:
         if getattr(self, 'pending', None) is not None:
             self.pending.cancel()
         self.current = self.initial
-        self.pending = self.visible = self.reserved = None
-        self.predictor = Predictor()
+        self.pending = None
+        self.visible, self.reserved, self.tracks = {}, {}, {}
+        self.threat, self.window = None, 0.
         self.tick = self.attempts = self.switches = 0
         self.phase, self.elapsed = 'TRACK', 0.
         self.trace = [self.current.derivative(0)]
@@ -175,17 +199,19 @@ class Simulation:
         point = tuple(self.current.derivative(self.join))
         velocity = self.current.derivative(self.join, 1)
         acceleration = self.current.derivative(self.join, 2)
-        prediction = self.predictor.forecast(LEAD_TICKS*DT if moving else 0.)
-        dynamic = bool(prediction.velocity.any())
+        predictions = {key: p.forecast(LEAD_TICKS*DT if moving else 0.)
+                       for key, p in self.tracks.items()}
+        dynamic = any(p.velocity.any() for p in predictions.values())
+        threat = self.threat
         tr, join = self.current, self.join
-        box = self.reserved
+        boxes = self.reserved.copy()
 
         def compute():
             start = time.monotonic()
             try:
                 scene = self.base
-                if box is not None:
-                    if not dynamic:
+                for key, box in boxes.items():
+                    if not predictions[key].velocity.any():
                         # A wall spanning both transverse axes separates the
                         # whole bounded workspace. No random search can cross.
                         center, size = map(np.asarray, box)
@@ -195,10 +221,12 @@ class Simulation:
                         opposite = (point-center)*(goal-center) < 0
                         if any(opposite[k] and np.delete(spans, k).all() for k in range(3)):
                             raise ValueError('Obstacle spans workspace')
-                    if moving:
-                        result = repair(tr, join, scene, prediction, self.half, self.seed)
-                        if result is not None:
-                            return result, time.monotonic()-start, ''
+                if moving and threat in predictions:
+                    others = [p for key, p in predictions.items() if key != threat]
+                    result = repair(tr, join, scene, predictions[threat], self.half, self.seed, others)
+                    if result is not None:
+                        return result, time.monotonic()-start, ''
+                for box in boxes.values():
                     scene = scene.with_box(box)
                 result = plan_trajectory(self.data, seed=self.seed, start=point, online=True,
                                          initial_va=(velocity, acceleration) if moving else None,
@@ -213,11 +241,53 @@ class Simulation:
             return False
         if self.current.acceleration_bound+1.5*self.current.velocity_bound/BRAKE > .8:
             return False
-        if self.reserved is None:
-            return True
-        extra = simulation_scene(dict(scene=self.data['scene'],
-                                voxels=voxelize(self.reserved, self.data['scene']['resolution'])))
-        return interval_free(self.current, extra, begin, begin+BRAKE/2)
+        return self.stop_interval_clear(begin, 0., begin-self.elapsed)
+
+    def stop_interval_clear(self, start, spent, delay):
+        # Bound each portion of the braking curve against the box swept
+        # during that same time interval, including any handover delay.
+        for p in self.tracks.values():
+            center, size = map(np.asarray, p.box)
+            step = .25 if p.velocity.any() else BRAKE
+            for t in np.arange(spent, BRAKE, step):
+                end = min(t+step, BRAKE)
+                sweep = Predictor()
+                sweep.box = (center+p.velocity*(delay+(t+end)/2-spent),
+                             size+abs(p.velocity)*(end-t))
+                if not sweep.clear(self.current, start+braking_progress(t),
+                                   start+braking_progress(end), self.half):
+                    return False
+        return True
+
+    def clear(self, tr, begin, end, half):
+        return all(p.clear(tr, begin, end, half) for p in self.tracks.values())
+
+    def conflict(self):
+        tr, t = self.current, self.elapsed
+        velocity = tr.derivative(t, 1)
+        conflicts = []
+        for key, p in self.tracks.items():
+            window = trigger_window(velocity, p.velocity)
+            # With one observation only, decide immediate conflicts now,
+            # and wait one tick for a velocity estimate for distant ones.
+            if len(p.samples) == 1:
+                window = min(window, LEAD_TICKS*DT+BRAKE+DT)
+            if not p.clear(tr, t, t+window, self.half):
+                conflicts.append((key, window))
+        if len(conflicts) > 1:
+            # Rank simultaneous threats by first contact, not track ID.
+            def contact(item):
+                key, hi = item
+                lo = 0.
+                for _ in range(7):
+                    mid = (lo+hi)/2
+                    if self.tracks[key].clear(tr, t, t+mid, self.half):
+                        lo = mid
+                    else:
+                        hi = mid
+                return hi
+            return min(conflicts, key=contact)
+        return conflicts[0] if conflicts else (None, 0.)
 
     def brake(self):
         if self.pending:
@@ -242,10 +312,11 @@ class Simulation:
         errors = [np.linalg.norm(new.derivative(0, d) -
                   (self.current.derivative(self.elapsed, d) if moving or d == 0 else 0.))
                   for d in range(3)]
-        if max(errors) > 1e-6 or not self.predictor.clear(new, 0., new.total_time, self.half):
+        if max(errors) > 1e-6 or not self.clear(new, 0., new.total_time, self.half):
             self.error = 'Rejected stale or discontinuous replacement'
             return False
         self.handovers.append(dict(time_s=self.tick*DT, speed_mps=float(np.linalg.norm(new.derivative(0,1))),
+                                   threat=self.threat, window_s=self.window,
                                    pva_errors=list(map(float, errors)), **getattr(new, "rejoin", {})))
         self.current, self.elapsed, self.phase = new, 0., 'TRACK'
         self.switches += 1
@@ -255,15 +326,19 @@ class Simulation:
         if self.phase in ('GOAL', 'CONFLICT'):
             return
         old = self.visible
-        self.visible = obstacle(self.case, self.tick)
-        self.reserved = self.predictor.observe(self.tick, self.visible)
-        self.peak_obstacle_speed = max(self.peak_obstacle_speed, float(np.linalg.norm(self.predictor.velocity)))
+        self.visible = observations(self.case, self.tick)
+        self.tracks = {key: self.tracks[key] if key in self.tracks else Predictor()
+                       for key in self.visible}
+        self.reserved = {key: self.tracks[key].observe(self.tick, box)
+                         for key, box in self.visible.items()}
+        for track in self.tracks.values():
+            self.peak_obstacle_speed = max(self.peak_obstacle_speed, float(np.linalg.norm(track.velocity)))
         changed = old != self.visible
-        clear = self.predictor.clear
+        clear = self.clear
         tr = self.current
-        if self.phase == 'TRACK' and self.visible is not None:
-            end = self.elapsed+REPLAN_WINDOW
-            if not clear(tr, self.elapsed, end, self.half):
+        if self.phase == 'TRACK' and self.visible:
+            self.threat, self.window = self.conflict()
+            if self.threat is not None:
                 join = self.elapsed+LEAD_TICKS*DT
                 if clear(tr, self.elapsed, join, self.half) and self.brake_clear(join):
                     self.request(True)
@@ -280,22 +355,20 @@ class Simulation:
                 elif not self.accept(True):
                     self.brake()
         elif self.phase in ('HOLD', 'WAIT', 'BRAKE') and changed:
-            if self.phase == 'BRAKE' and self.reserved is not None:
-                extra = simulation_scene(dict(scene=self.data['scene'],
-                    voxels=voxelize(self.reserved, self.data['scene']['resolution'])))
-                if not interval_free(tr, extra, self.elapsed, self.stop):
+            if self.phase == 'BRAKE':
+                if not self.stop_interval_clear(self.brake_start, (self.tick-self.brake_tick)*DT, 0.):
                     self.phase, self.error = 'CONFLICT', 'Stopping path obstructed'
                     return
-            if self.phase == 'HOLD' or self.visible is None:
+            if self.phase == 'HOLD' or not self.visible:
                 if self.pending:
                     self.pending.cancel()
                 self.request(False)
                 if self.phase == 'HOLD':
                     self.phase = 'WAIT'
         if self.phase == 'BRAKE':
-            u = min(1., (self.tick-self.brake_tick+1)*DT/BRAKE)
-            self.elapsed = self.brake_start+BRAKE*(u-u**3+.5*u**4)
-            if u >= 1:
+            spent = (self.tick-self.brake_tick+1)*DT
+            self.elapsed = self.brake_start+braking_progress(spent)
+            if spent >= BRAKE:
                 self.phase = 'WAIT' if self.pending else 'HOLD'
         elif self.phase == 'WAIT' and self.pending.done():
             if not self.accept(False):

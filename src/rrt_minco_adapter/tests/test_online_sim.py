@@ -1,3 +1,4 @@
+import json
 import sys
 import unittest
 from pathlib import Path
@@ -179,7 +180,7 @@ class OnlineTests(unittest.TestCase):
             self.assertEqual(overlay.free(a,b), tiled.free(a,b))
 
     def test_static_obstacle_rechecked_when_entering_replan_window(self):
-        from online_sim import REPLAN_WINDOW
+        from online_sim import trigger_window
         sim = Simulation(self.data, 'clear')
         self.addCleanup(sim.pool.shutdown)
         tr = sim.initial
@@ -192,8 +193,9 @@ class OnlineTests(unittest.TestCase):
                     break
             request.assert_called_once_with(True)
             self.assertGreater(begin, 0.)
-            self.assertTrue(sim.predictor.clear(tr, begin-DT, begin-DT+REPLAN_WINDOW, sim.half))
-            self.assertFalse(sim.predictor.clear(tr, begin, begin+REPLAN_WINDOW, sim.half))
+            previous = trigger_window(tr.derivative(begin-DT, 1), np.zeros(3))
+            self.assertTrue(sim.clear(tr, begin-DT, begin-DT+previous, sim.half))
+            self.assertFalse(sim.clear(tr, begin, begin+sim.window, sim.half))
 
     def test_turning_cost_ignores_repeated_endpoints(self):
         from types import SimpleNamespace
@@ -204,3 +206,75 @@ class OnlineTests(unittest.TestCase):
         bent = score([[0,0], [1,0], [1,0], [1,1]])
         self.assertEqual(straight[1], 0.)
         self.assertGreater(bent[0], straight[0])
+
+    def test_velocity_and_closing_speed_advance_trigger(self):
+        from online_sim import trigger_window, HORIZON, BRAKE
+        v = np.array([.2, 0., 0.])
+        self.assertLess(trigger_window(v/2, v*0), trigger_window(v, v*0))
+        self.assertLess(trigger_window(v, v), trigger_window(v, -v))
+        self.assertEqual(trigger_window(v, -100*v), HORIZON)
+        self.assertGreaterEqual(trigger_window(v*0, v*0), LEAD_TICKS*DT+BRAKE)
+
+    def test_multiple_tracks_and_earliest_threat(self):
+        sim = Simulation(self.data, 'multi')
+        self.addCleanup(sim.pool.shutdown)
+        sim.tick = 90
+        sim.advance()
+        sim.advance()
+        self.assertEqual(set(sim.tracks), {0, 1, 2})
+        np.testing.assert_allclose(sim.tracks[0].velocity, [.065,0,0])
+        np.testing.assert_allclose(sim.tracks[2].velocity, [0,-.055,0])
+        sim.tick = 260
+        sim.advance()
+        self.assertEqual(set(sim.tracks), {2})
+        sim.elapsed = 6.
+        sim.tracks = {0: Predictor(), 1: Predictor()}
+        for key, t in enumerate([14., 10.]):
+            for tick in range(2):
+                sim.tracks[key].observe(tick, (sim.current.derivative(t), [.2]*3))
+        self.assertEqual(sim.conflict()[0], 1)
+        self.assertFalse(sim.clear(sim.current, 6., 11., sim.half))
+
+    def test_separate_boxes_do_not_fill_gap(self):
+        scene = VoxelScene(self.data).with_box(([0,0,.5], [.2]*3)).with_box(([2,0,.5], [.2]*3))
+        for x in [0., 2.]:
+            self.assertFalse(scene.free([x,-1,.5], [x,1,.5]))
+        self.assertTrue(scene.free([1,-1,.5], [1,1,.5]))
+
+    def test_subdivision_preserves_derivative_bounds(self):
+        from moving_minco import derivative_bounds
+        rng = np.random.default_rng(42)
+        for n, dim in ((4,3), (5,3), (5,1)):
+            controls = rng.normal(size=(12,n,dim))
+            np.testing.assert_allclose(derivative_bounds(controls), piece_norm_bounds(controls),
+                                       atol=1e-13, rtol=1e-13)
+
+    def test_circle_curvature_with_duplicate_points(self):
+        from local_repair import peak_curvature
+        t = np.linspace(0, np.pi/2, 2001)
+        circle = np.column_stack((2*np.cos(t), 2*np.sin(t), np.zeros_like(t)))
+        self.assertAlmostEqual(peak_curvature(np.repeat(circle, 2, axis=0)), .5, delta=.001)
+
+    def test_two_nonzero_handoffs(self):
+        sim = Simulation(self.data, 'clear')
+        self.addCleanup(sim.pool.shutdown)
+        def boxes(case, tick):
+            if 30 <= tick < 155:
+                return {0: ([1.4,1.4,.35], [.2,.2,.7])}
+            if 175 <= tick:
+                return {1: ([3.15,3.15,.35], [.2,.2,.7])}
+            return {}
+        with patch('online_sim.observations', side_effect=boxes):
+            for _ in range(700):
+                sim.advance()
+                if sim.pending:
+                    sim.pending.result(timeout=10)
+                if sim.phase in ('GOAL', 'HOLD', 'CONFLICT'):
+                    break
+        self.assertEqual((sim.phase, sim.brakes), ('GOAL', 0))
+        self.assertEqual([h['threat'] for h in sim.handovers], [0,1])
+        json.dumps(sim.handovers, allow_nan=False)
+        for h in sim.handovers:
+            self.assertGreater(h['speed_mps'], .01)
+            self.assertLess(max(h['pva_errors']), 1e-6)
+            self.assertGreater(h['rrt_nodes'], 2)

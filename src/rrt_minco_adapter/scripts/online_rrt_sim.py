@@ -15,7 +15,8 @@ from std_srvs.srv import Empty, EmptyResponse
 from visualization_msgs.msg import Marker, MarkerArray
 
 sys.path.insert(0, str(Path(rospkg.RosPack().get_path('rrt_minco_adapter'))/'rrt_core'))
-from online_sim import DT, Simulation, obstacle
+from online_sim import DT, Simulation, observations
+from local_repair import peak_curvature
 
 FRAME = 'rrt_sim_map'
 
@@ -60,17 +61,23 @@ def view(s):
     for i, (dx,dy) in enumerate(((1,1),(1,-1),(-1,1),(-1,-1))):
         objects.append(marker(7+i, Marker.CYLINDER, pos+[.11*dx,.11*dy,.07],
                               (.15,.15,.035), (.03,.45,1.,1.)))
-    for i, box in enumerate((s.visible, s.reserved if s.case == 'moving' else None)):
-        center, size = box or ((0,0,0), (1,1,1))
-        m = marker(11+i, Marker.CUBE, center, size, (1.,.33,.01,.85 if i == 0 else .16))
-        if not box:
-            m.action = Marker.DELETE
-        objects.append(m)
+    for key in range(3):
+        track = s.tracks.get(key)
+        sweep = s.reserved[key] if track and track.velocity.any() else None
+        for i, box in enumerate((s.visible.get(key), sweep)):
+            center, size = box or ((0,0,0), (1,1,1))
+            m = marker(20+2*key+i, Marker.CUBE, center, size, (1.,.33,.01,.85 if i == 0 else .16))
+            if not box:
+                m.action = Marker.DELETE
+            objects.append(m)
     status = marker(13, Marker.TEXT_VIEW_FACING, (-1.25,2.,2.15), (0,0,.16), (.08,.12,.2,1.))
     status.text = '%s   |   %s   |   %.1f s   |   Z %.2f m\nReplans %d   |   Switched %d' % (
         s.case.upper(), s.phase, DT*s.tick, pos[2], s.attempts, s.switches)
-    if s.predictor.velocity.any():
-        status.text += '\nObstacle %.3f m/s' % np.linalg.norm(s.predictor.velocity)
+    if s.tracks:
+        status.text += '\n'+'   '.join('#%d %.2f m/s' % (key, np.linalg.norm(p.velocity))
+                                       for key, p in s.tracks.items())
+    if s.phase == 'REPLAN':
+        status.text += '\nTrigger #%d   %.1f s' % (s.threat, s.window)
     objects.append(status)
     return MarkerArray(markers=objects)
 
@@ -86,14 +93,14 @@ def summary(s):
         ids = s.base.tree.query_ball_point(p, nearest+np.sqrt(3)*r)
         delta = np.abs(s.base.points[ids]-p)-r
         gap = min(gap, np.linalg.norm(np.maximum(delta, 0), axis=1).min())
-        box = obstacle(s.case, tick)
-        if box:
+        for box in observations(s.case, tick).values():
             gap = min(gap, np.linalg.norm(np.maximum(abs(p-box[0])-np.asarray(box[1])/2, 0)))
     jerk = np.diff(points, n=3, axis=0)/DT**3
     return dict(scenario=s.case, phase=s.phase, sim_seconds=round(s.tick*DT, 2),
                 replans=s.attempts, switches=s.switches, planning_seconds=s.costs,
                 handovers=s.handovers, brakes=s.brakes, peak_obstacle_speed_mps=s.peak_obstacle_speed,
                 length_m=float(np.linalg.norm(steps, axis=1).sum()),
+                sampled_peak_curvature=peak_curvature(points),
                 z_max_m=float(points[:,2].max()), min_sampled_center_gap_m=float(gap),
                 sampled_jerk_rms=float(np.sqrt(np.mean(np.sum(jerk**2, axis=1)))) if len(jerk) else None,
                 error=s.error)
@@ -141,7 +148,7 @@ def main():
         if changed or s.phase not in ('GOAL', 'CONFLICT', 'HOLD'):
             display.publish(view(s))
         rate.sleep()
-        waiting_for_removal = s.case in ('remove', 'moving') and s.reserved is not None
+        waiting_for_removal = s.case in ('remove', 'moving', 'multi', 'successive') and bool(s.reserved)
         if s.phase not in ('GOAL', 'CONFLICT', 'HOLD') or waiting_for_removal:
             s.advance()
 

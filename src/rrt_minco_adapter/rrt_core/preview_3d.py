@@ -21,6 +21,7 @@ class VoxelScene:
             raise ValueError('Invalid 3D map or altitude range')
         self.resolution = resolution
         self.extra = None
+        self.slabs = ()
         self.tree = cKDTree(self.points)
         # Level vehicle, reference at geometric centre, 10 cm tracking allowance.
         xy = math.hypot(.37, .37)/2 + .10
@@ -45,16 +46,16 @@ class VoxelScene:
         axes = [np.linspace(-max(0., d-r)/2, max(0., d-r)/2, int(np.ceil(d/r)))
                 for d in size]
         scene.extra = np.stack(np.meshgrid(*axes), axis=-1).reshape(-1, 3)+center
-        scene.box_min = scene.extra.min(axis=0)
-        scene.box_max = scene.extra.max(axis=0)
+        scene.slabs = self.slabs+((scene.extra.min(axis=0), scene.extra.max(axis=0)),)
+        if self.extra is not None:
+            scene.extra = np.vstack((self.extra, scene.extra))
         return scene
 
     def nearby(self, low, high, static_only=False):
         radius = np.linalg.norm((high-low)/2 + self.half)
         ids = self.tree.query_ball_point((low+high)/2, radius+1e-9)
         pts = self.points[ids]
-        if (not static_only and self.extra is not None and (self.box_min <= high+self.half).all()
-                and (self.box_max >= low-self.half).all()):
+        if not static_only and self.extra is not None:
             pts = np.vstack((pts, self.extra))
         return pts[((pts >= low-self.half) & (pts <= high+self.half)).all(axis=1)]
 
@@ -65,9 +66,9 @@ class VoxelScene:
             return False
         # Overlapping tiles form a solid box. One slab test is sufficient
         # for an RRT edge, even when the overlay contains hundreds of cubes.
-        if self.extra is not None:
+        for box_min, box_max in self.slabs:
             enter, leave = 0., 1.
-            for x, y, l, h, r in zip(a, b, self.box_min, self.box_max, self.half):
+            for x, y, l, h, r in zip(a, b, box_min, box_max, self.half):
                 if max(x, y) < l-r or min(x, y) > h+r:
                     break
                 if x != y:
