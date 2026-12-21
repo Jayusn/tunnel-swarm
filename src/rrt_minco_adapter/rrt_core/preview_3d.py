@@ -96,9 +96,9 @@ class VoxelScene:
         return self.certified(np.array(left), depth+1) and self.certified(np.array(right[::-1]), depth+1)
 
 
-def plan_trajectory(data, z_max=1.2, seed=7):
+def plan_trajectory(data, z_max=1.2, seed=7, start=(0., 0., .5)):
     scene = VoxelScene(data, z_max)
-    start, goal = (0., 0., .5), (4., 4., .5)
+    goal = (4., 4., .5)
     # Leave interpolation room around the polyline. Check the actual curve separately.
     search = VoxelScene(data, z_max, padding=.035)
     route, _ = plan(search, start, goal, seed=seed, iterations=6000, optimization_time=.35)

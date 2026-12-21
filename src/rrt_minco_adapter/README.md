@@ -451,3 +451,32 @@ roslaunch rrt_minco_adapter compare_saved_map.launch map_file:=$HOME/rrt_maps/si
 
 
 2026-11-25当前终点更新为(4,4,0.5)，覆盖此前(3.5,5)和(4,5)默认值。起点(0,0,0.5)、范围[-2,6]×[-2,6]、总净空0.3m不变，重启对应入口生效。
+
+## 三维在线重规划仿真（仅 RViz）
+
+在开发工作区运行以下命令，使用独立的本机 ROS Master 14328 和默认地图 ~/rrt_maps/site.json。
+需要 ROS Noetic、RViz、tf2_ros 和本包的 Python 依赖。关闭 RViz 后再切换场景。
+
+```bash
+bash ~/match_ws/src/rrt_minco_adapter/scripts/run_online_sim.sh scenario:=box
+```
+
+同一窗口重放时，在新终端运行：
+
+```bash
+source ~/match_ws/devel/setup.bash
+env -u ROS_HOSTNAME ROS_IP=127.0.0.1 ROS_MASTER_URI=http://127.0.0.1:14328 rosservice call /rrt_online_sim/restart '{}'
+```
+
+场景可选 clear（无干扰）、box（高箱）、low（矮箱）、blocked（封路）、
+remove（封路后第 20 秒移除）、moving（横穿，预留已知扫掠体积）。
+障碍从第 6 秒出现。可传入 map_file、seed、rviz:=false。
+事件位置针对默认地图设置，更换地图不保证触发绕行。
+红线是初始轨迹，绿线是新轨迹，紫线是已走轨迹，橙色是新增障碍，蓝色是虚拟机。
+
+仿真从 (0,0,0.5) 到 (4,4,0.5)，每 0.1 秒更新理想观测。
+占据变化时检查剩余曲线，冲突时沿原曲线减速 3 秒，同时从预计停车点异步求解。
+停稳后切换至通过检查的新轨迹。HOLD 表示无可用路线，CONFLICT 表示无法确认制动安全。
+GOAL、HOLD、CONFLICT 的最近一次结果分别写入 ~/.ros/rrt_online_sim/ 下的场景名_状态.json 和 .csv。
+距离为采样参考点到记录障碍表面的距离，jerk 为离散三阶差分估计。
+未模拟传感器遮挡、定位误差、控制器或动力学，未知区域未认证。仿真不发送飞行指令。

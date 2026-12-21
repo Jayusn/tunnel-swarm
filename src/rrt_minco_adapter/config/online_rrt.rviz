@@ -1,0 +1,51 @@
+Panels:
+  - Class: rviz/Displays
+    Name: Displays
+  - Class: rviz/Views
+    Name: Views
+Visualization Manager:
+  Class: ""
+  Global Options:
+    Background Color: 240; 240; 240
+    Fixed Frame: rrt_sim_map
+    Frame Rate: 30
+  Displays:
+    - Class: rviz/Marker
+      Name: Static voxels
+      Enabled: true
+      Marker Topic: /rrt_online_sim/map
+      Queue Size: 1
+      Value: true
+    - Class: rviz/Grid
+      Name: Ground reference grid
+      Enabled: true
+      Cell Size: 0.5
+      Plane Cell Count: 20
+      Color: 160; 160; 160
+      Alpha: 0.3
+      Reference Frame: <Fixed Frame>
+      Value: true
+    - Class: rviz/MarkerArray
+      Name: Online RRT simulation
+      Marker Topic: /rrt_online_sim/display
+      Enabled: true
+      Value: true
+  Tools:
+    - Class: rviz/Interact
+    - Class: rviz/MoveCamera
+    - Class: rviz/Select
+  Views:
+    Current:
+      Class: rviz/Orbit
+      Name: Current View
+      Target Frame: <Fixed Frame>
+      Distance: 10
+      Pitch: 1.06
+      Yaw: 0.05
+      Focal Point:
+        X: 2.0
+        Y: 2.0
+        Z: 0.8
+Window Geometry:
+  Width: 1200
+  Height: 900
