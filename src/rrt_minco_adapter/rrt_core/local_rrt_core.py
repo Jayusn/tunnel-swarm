@@ -80,7 +80,7 @@ class Tree:
         nearest=min(range(len(self.points)),key=lambda i:math.dist(self.points[i],target))
         p=self.points[nearest]; distance=math.dist(p,target)
         if distance<1e-9: return None
-        q=tuple(p[k]+(target[k]-p[k])*min(step,distance)/distance for k in range(2))
+        q=tuple(p[k]+(target[k]-p[k])*min(step,distance)/distance for k in range(len(p)))
         if not scene.free(p,q): return None
         near=[i for i in range(len(self.points)) if math.dist(self.points[i],q)<radius]
         parent=nearest; cost=self.cost[parent]+math.dist(p,q)
@@ -115,9 +115,9 @@ def refine(path,scene):
     for _ in range(12):
         changed=False
         for i in range(1,len(result)-1):
-            a,p,b=result[i-1:i+2];target=tuple((a[k]+b[k])/2 for k in range(2))
+            a,p,b=result[i-1:i+2];target=tuple((a[k]+b[k])/2 for k in range(len(p)))
             for fraction in (1.,.5,.25,.125,.0625):
-                q=tuple(p[k]+fraction*(target[k]-p[k]) for k in range(2))
+                q=tuple(p[k]+fraction*(target[k]-p[k]) for k in range(len(p)))
                 if scene.free(a,q) and scene.free(q,b) and math.dist(a,q)+math.dist(q,b)<math.dist(a,p)+math.dist(p,b)-1e-6:
                     result[i]=q;changed=True;break
         result=shortcut(result,scene)
@@ -168,7 +168,16 @@ def plan(scene,start,goal,seed=7,iterations=3000,timeout=8.,step=0.3,radius=0.8,
             break
         side=(iteration%2) if best is None else (0 if iteration%10<7 else 1)
         tree,other=trees[side],trees[1-side]
-        if best is None:
+        if len(start) == 3:
+            bias = goal if side == 0 else start
+            if best and rng.random() < .7:
+                centre = rng.choice(best)
+                target = tuple(rng.gauss(x, .35) for x in centre)
+            elif rng.random() < .15:
+                target = bias
+            else:
+                target = tuple(rng.uniform(*scene.bounds[k:k+2]) for k in (0, 2, 4))
+        elif best is None:
             bias=goal if side==0 else start
             if rng.random()<0.7: target=(rng.gauss(bias[0],0.8),rng.gauss(bias[1],0.8))
             else:

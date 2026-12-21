@@ -1,0 +1,17 @@
+<launch>
+  <arg name="map_file" default="$(env HOME)/rrt_maps/site.json"/>
+  <arg name="z_max" default="1.2"/>
+  <arg name="seed" default="7"/>
+  <arg name="rviz" default="true"/>
+  <node pkg="rrt_minco_adapter" type="preview_rrt_3d.py" name="rrt_3d_preview" output="screen">
+    <env name="OPENBLAS_NUM_THREADS" value="1"/>
+    <param name="map_file" value="$(arg map_file)"/>
+    <param name="z_max" value="$(arg z_max)" type="double"/>
+    <param name="seed" value="$(arg seed)" type="int"/>
+  </node>
+  <node if="$(arg rviz)" pkg="rviz" type="rviz" name="rrt_3d_rviz"
+        args="-d $(find rrt_minco_adapter)/config/grid_map.rviz">
+    <remap from="/UAV0/rrt/voxel_map" to="/rrt_3d_preview/voxels"/>
+    <remap from="/UAV0/rrt/dry_run_path" to="/rrt_3d_preview/path"/>
+  </node>
+</launch>
