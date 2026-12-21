@@ -306,3 +306,53 @@ def repair(tr, join, scene, prediction, half, seed, others=()):
     best.rejoin.update(joint_before=float(initial_cost), joint_after=float(value),
                        joint_updates=updates, joint_time_change_s=best.rejoin['patch_s']-original_time)
     return best
+
+
+def hover_escape(start, scene, tracks, half, seed):
+    """Search a short rest-to-rest RRT/MINCO retreat from a threatened hover."""
+    # Rank endpoints by separation from predicted sweeps, not just current boxes.
+    angles = np.arange(12)*np.pi/6
+    xy = np.column_stack((np.cos(angles), np.sin(angles), np.zeros_like(angles)))
+    directions = np.vstack((xy, [0.,0.,1.], (xy+[0.,0.,1.])/np.sqrt(2)))
+    goals = np.vstack([start+d*directions for d in (.24, .42, .6)])
+    scores = np.full(len(goals), np.inf)
+    for p in tracks:
+        center, size = p.sweep(.5, 5.)
+        gap = (abs(goals-center)-np.asarray(size)/2-half).max(axis=1)
+        scores = np.minimum(scores, gap)
+    scores = np.minimum(scores, .22)-.24*np.linalg.norm(goals-start, axis=1)
+    padded = scene.padded(.035)
+    domain = tuple(np.column_stack((np.maximum(start-.7, scene.low),
+                                    np.minimum(start+.7, scene.high))).ravel())
+    # Use the actual clearance on departure: a certified braking point can
+    # lie inside the extra RRT sampling padding. Preserve it at the new stop.
+    tried = 0
+    for index in np.argsort(-scores):
+        goal = goals[index]
+        if not padded.free(goal, goal):
+            continue
+        tried += 1
+        if tried > 10:
+            break
+        try:
+            route, stats = plan(scene, start, goal, seed=seed+tried, step=.15,
+                                connect=.45, sample_bounds=domain, timeout=.004,
+                                optimization_time=0.)
+            if stats['length'] > .8:
+                continue
+            knots, durations, _ = sparse_fit(np.asarray(route))
+            guide = SimpleNamespace(optimized_knots=knots, durations=durations)
+            curve = MovingTrajectory(guide, scene, np.zeros(3), np.zeros(3), heads=(1.,))
+        except (ValueError, RuntimeError, np.linalg.LinAlgError):
+            continue
+        if not all(p.clear(curve, 0., curve.total_time, half, rolling=False) for p in tracks):
+            continue
+        for p in tracks:
+            center, size = p.sweep(curve.total_time, curve.total_time+1.)
+            if np.all(abs(goal-center) <= np.asarray(size)/2+half):
+                break
+        else:
+            curve.rejoin = dict(method='hover_escape', rrt_seed=stats['seed'],
+                                rrt_nodes=stats['nodes'], rrt_route=np.asarray(route).tolist())
+            return curve
+    return None

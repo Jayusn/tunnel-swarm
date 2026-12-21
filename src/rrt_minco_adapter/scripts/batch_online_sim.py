@@ -37,7 +37,7 @@ def run(sim, case):
                 trigger_windows_s=json.dumps([round(h['window_s'], 3) for h in sim.handovers]),
                 sampled_clearance_violation=bool(gap <= 0.),
                 sampled_box_margin_m=round(gap, 5) if np.isfinite(gap) else '',
-                switches=sim.switches, brakes=sim.brakes,
+                switches=sim.switches, brakes=sim.brakes, escapes=sim.escapes,
                 backup_switches=sum(h['backup_index'] > 0 for h in sim.handovers),
                 local=sum(h.get('keeps_suffix', False) for h in sim.handovers),
                 retimed=sum(h.get('delay_s', 0.) > 0. for h in sim.handovers),
