@@ -3,8 +3,9 @@ from copy import copy
 from functools import lru_cache
 from types import SimpleNamespace
 import numpy as np
+from scipy.optimize import minimize
 from scipy.spatial import cKDTree
-from minco_trajectory import basis
+from minco_trajectory import basis, coefficient_map
 from local_rrt_core import plan
 from moving_minco import MovingTrajectory, splice
 from trajectory_backend import build_trajectory
@@ -46,6 +47,60 @@ def sparse_fit(knots):
 _NODES, _WEIGHTS = np.polynomial.legendre.leggauss(3)
 _WEIGHTS = _WEIGHTS/2
 _JERK = np.array([basis((u+1)/2, 3) for u in _NODES])
+_ORDERS = np.arange(1, 6)[:, None]
+_FACTORIAL = np.array([1., 2., 6., 24., 120.])[:, None]
+
+
+def patch_objective(x, knots, durations, head, tail):
+    """Minimum-jerk energy with spatial and relative-time trust penalties."""
+    n = len(durations)
+    points = knots.copy()
+    points[1:-1] += x[:-n].reshape(-1, 3)
+    dt = durations*(1.+x[-n:])
+    boundary = np.vstack((points, *head, *tail))
+    coeff = (coefficient_map(dt, True, True)@boundary).reshape(n, 6, 3)
+    jerk = _JERK @ coeff
+    energy = np.sum((jerk*jerk).sum(axis=2) @ _WEIGHTS / dt**5)
+    # Integrating the variation by parts leaves only knot terms (C4).
+    # With endpoint PVA fixed, the energy gradient in duration can be
+    # evaluated at u=0 using physical derivatives.
+    v, a, j, snap, fifth = (coeff[:, 1:]*_FACTORIAL/dt[:, None, None]**_ORDERS).transpose(1, 0, 2)
+    dp = -2.*np.diff(fifth, axis=0)
+    dt_grad = (2.*(snap*a-fifth*v)-j*j).sum(axis=1)
+    # Encourage shorter patches without concentrating delay in one span.
+    drift = np.cumsum(dt-durations)
+    loss = 2.*energy+.02*dt.sum()+x@x+.1*(drift@drift)
+    dt_grad += .1*np.cumsum(drift[::-1])[::-1]
+    grad = np.concatenate((2.*dp.ravel(), (2.*dt_grad+.02)*durations))+2.*x
+    return loss, grad
+
+
+def refined_fits(knots, durations, head, tail, old_points, old_times):
+    """Warm start at matching arc fractions of the previous MINCO patch."""
+    chord = np.r_[0., np.cumsum(np.linalg.norm(np.diff(old_points, axis=0), axis=1))]
+    grid = np.r_[0., np.cumsum(np.linalg.norm(np.diff(knots, axis=0), axis=1))]
+    if min(chord[-1], grid[-1]) < 1e-8:
+        return
+    grid *= chord[-1]/grid[-1]
+    previous = np.column_stack([np.interp(grid, chord, axis) for axis in old_points.T])
+    old_dt = np.diff(np.interp(grid, chord, old_times))
+    # Stay local to this RRT branch, including when the old path is blocked.
+    warm = np.concatenate(((previous-knots)[1:-1].ravel(), old_dt/durations-1.))
+    bounds = [(-.12, .12)]*warm.size
+    try:
+        result = minimize(patch_objective, np.clip(.25*warm, -.12, .12),
+                          args=(knots, durations, head, tail), method='L-BFGS-B',
+                          jac=True, bounds=bounds, options={'maxiter': 6, 'maxls': 5})
+    except (ValueError, np.linalg.LinAlgError):
+        return
+    if not result.nit or not np.isfinite(result.x).all():
+        return
+    n = len(durations)
+    for fraction in (1., .5, .25):
+        step = fraction*result.x
+        points = knots.copy()
+        points[1:-1] += step[:-n].reshape(-1, 3)
+        yield points, durations*(1.+step[-n:])
 
 
 def joint_trials(knots, durations, prediction, half, scale, sharp):
@@ -150,7 +205,8 @@ def repair(tr, join, scene, prediction, half, seed, others=()):
                 continue
             cost, turning = curve_cost(candidate)
             curvature = peak_curvature(candidate.points)
-            cost += .08*curvature
+            # Prefer earlier reconnection for otherwise similar routes.
+            cost += .08*curvature+.002*(tr.times[i]-tr.times[indices[0]])
             roomy = not dynamic or prediction.clear(candidate, 0., candidate.total_time,
                                                      half+.035, rolling=False)
             cost = (not roomy, cost)
@@ -256,12 +312,8 @@ def repair(tr, join, scene, prediction, half, seed, others=()):
         return None
     backups = [c for _, c in sorted(certified.values(), key=lambda entry: entry[0])
                if c is not best][:3]
-    if not dynamic:
-        best.backups = backups
-        return best
 
-    # Refine the winning RRT patch at two scales. Keep the original as an
-    # incumbent so a failed or more expensive trial cannot displace it.
+    # Keep the certified RRT fit unless a revalidated patch improves the score.
     search_scene = scene.padded(.035)
     reference = cKDTree(positions)
     tracks = (prediction, *others)
@@ -278,13 +330,10 @@ def repair(tr, join, scene, prediction, half, seed, others=()):
     count = len(best.durations)-(len(tr.durations)-i)
     original_time = best.rejoin['patch_s']
     updates = 0
-    for scale in (1., .5):
-        if scale < 1. and best.rejoin['curvature'] < 5.:
-            break
-        controls = best.control_points[:count]
-        knots = np.vstack((controls[:, 0], controls[-1, -1]))
-        for points, dt in joint_trials(knots, best.durations[:count], prediction, half, scale,
-                                       best.rejoin['curvature'] > 5.):
+
+    def improve(trials, first_only=False):
+        nonlocal best, value, updates
+        for points, dt in trials:
             guide = SimpleNamespace(optimized_knots=points, durations=dt)
             try:
                 patch = MovingTrajectory(guide, search_scene, *head, end_va=tail, heads=(1.,))
@@ -293,8 +342,8 @@ def repair(tr, join, scene, prediction, half, seed, others=()):
                 continue
             if not clear(candidate):
                 continue
-            if not best_cost[0] and not prediction.clear(candidate, 0., candidate.total_time,
-                                                        half+.035, rolling=False):
+            if dynamic and not best_cost[0] and not prediction.clear(
+                    candidate, 0., candidate.total_time, half+.035, rolling=False):
                 continue
             cost, turning, curvature = score(candidate)
             if cost < value:
@@ -302,7 +351,33 @@ def repair(tr, join, scene, prediction, half, seed, others=()):
                 candidate.rejoin.update(turning=float(turning), curvature=curvature)
                 best, value = candidate, cost
                 updates += 1
+                if first_only:
+                    break
+
+    def patch_knots():
+        controls = best.control_points[:count]
+        return np.vstack((controls[:, 0], controls[-1, -1]))
+
+    if dynamic:
+        for scale in (1., .5):
+            if scale < 1. and best.rejoin['curvature'] < 5.:
+                break
+            improve(joint_trials(patch_knots(), best.durations[:count], prediction, half,
+                                 scale, best.rejoin['curvature'] > 5.))
+
+    # Avoid disturbing gentle fits. For a moving threat, preserve the
+    # discrete crossing schedule unless there is a sharp bend.
+    before_refit = updates
+    sharp = best.rejoin['curvature'] >= 3.
+    if sharp or (not dynamic and (best.rejoin['turning'] >= 1.5 or best.rejoin['curvature'] >= 2.)):
+        knots = patch_knots()
+        end = tr.times[i]
+        k = np.searchsorted(times, end)
+        improve(refined_fits(knots, best.durations[:count], head, tail,
+                             np.vstack((positions[:k], knots[-1])), np.r_[times[:k], end]),
+                first_only=True)
     best.backups = backups
-    best.rejoin.update(joint_before=float(initial_cost), joint_after=float(value),
+    best.rejoin.update(continuous=updates > before_refit,
+                       joint_before=float(initial_cost), joint_after=float(value),
                        joint_updates=updates, joint_time_change_s=best.rejoin['patch_s']-original_time)
     return best
