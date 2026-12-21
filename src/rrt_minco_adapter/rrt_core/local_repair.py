@@ -3,6 +3,8 @@ from copy import copy
 from functools import lru_cache
 from types import SimpleNamespace
 import numpy as np
+from scipy.spatial import cKDTree
+from minco_trajectory import basis
 from local_rrt_core import plan
 from moving_minco import MovingTrajectory, splice
 from trajectory_backend import build_trajectory
@@ -39,6 +41,69 @@ def sparse_fit(knots):
     grid = np.linspace(0., chord[-1], max(3, int(np.ceil(chord[-1]/.8)))+1)
     points = np.column_stack([np.interp(grid, chord, axis) for axis in knots.T])
     return points, np.diff(grid)/.18, (1.,)
+
+
+_NODES, _WEIGHTS = np.polynomial.legendre.leggauss(3)
+_WEIGHTS = _WEIGHTS/2
+_JERK = np.array([basis((u+1)/2, 3) for u in _NODES])
+
+
+def joint_trials(knots, durations, prediction, half, scale, sharp):
+    """Direct search in knot and interval space around a certified RRT fit."""
+    if len(durations) < 2:
+        return
+    t = np.r_[0., np.cumsum(durations)]
+    center, size = prediction.box
+    relative = knots-center-t[:, None]*prediction.velocity
+    gaps = abs(relative)-np.asarray(size)/2-half
+    j = 1+np.argmin(gaps[1:-1].max(axis=1))
+    # Move the time of closest approach in both directions. Keep positive
+    # intervals even if the encounter lies in a short first piece.
+    u = np.minimum(t/t[j], 1.)
+    weights = np.diff(u*u*(3-2*u))
+    shift = scale*min(1., .18*t[j])
+    smooth = knots.copy()
+    smooth[1:-1] += scale*.22*(knots[:-2]-2*knots[1:-1]+knots[2:])
+    # Couple spatial offset to the box motion during the time change.
+    # Taper the offset to zero at both fixed boundary states.
+    taper = np.minimum(u, (t[-1]-t)/(t[-1]-t[j]))
+    if sharp:
+        # Long waits concentrated in the first piece can reverse velocity.
+        # Move some slack from the entry to subsequent spans.
+        lengths = np.linalg.norm(np.diff(smooth, axis=0), axis=1)
+        cruise = lengths/.18
+        transfer = max(0., durations[0]-cruise[0])
+        if transfer > .01:
+            for fraction in (.35, .75):
+                dt = durations.copy()
+                dt[0] -= fraction*transfer
+                dt[1:] += fraction*transfer*durations[1:]/durations[1:].sum()
+                yield smooth, np.maximum(dt, lengths/.2)
+    for delta in (-shift, shift):
+        moved = smooth+delta*taper[:, None]*prediction.velocity
+        for points in (smooth, moved):
+            lengths = np.linalg.norm(np.diff(points, axis=0), axis=1)
+            yield points, np.maximum(durations+delta*weights, lengths/.2)
+
+
+def motion_cost(candidate, reference, tracks, half):
+    """Soft costs only. Continuous collision and dynamics checks remain mandatory."""
+    # Exact integral of squared jerk via three-point Gauss quadrature.
+    c = candidate.coefficients
+    jerk = _JERK @ c
+    energy = np.sum((jerk*jerk).sum(axis=2) @ _WEIGHTS / candidate.durations**5)
+    points = candidate.points.reshape(len(c), -1, 3)
+    u = np.linspace(0., 1., points.shape[1])
+    times = (candidate.times[:-1, None]+candidate.durations[:, None]*u).ravel()
+    risk = 0.
+    for p in tracks:
+        center, size = p.box
+        rel = candidate.points-center-times[:, None]*p.velocity
+        gap = (abs(rel)-np.asarray(size)/2-half).max(axis=1)
+        risk += max(0., .1-gap.min())**2
+    # Spatial distance to the old path, independent of its time parameter.
+    deviation = reference.query(candidate.points[::4])[0].mean()
+    return 2.*energy+10.*risk+.4*deviation
 
 
 def repair(tr, join, scene, prediction, half, seed, others=()):
@@ -181,4 +246,51 @@ def repair(tr, join, scene, prediction, half, seed, others=()):
             continue
         evaluate(path, sparse_fit(guide.optimized_knots))
         evaluate(path, (guide.optimized_knots, guide.durations, None))
+    if best is None or not dynamic:
+        return best
+
+    # Refine the winning RRT patch at two scales. Keep the original as an
+    # incumbent so a failed or more expensive trial cannot displace it.
+    search_scene = scene.padded(.035)
+    reference = cKDTree(positions)
+    tracks = (prediction, *others)
+
+    def score(candidate):
+        cost, turning = curve_cost(candidate)
+        curvature = peak_curvature(candidate.points)
+        return cost+.08*curvature+motion_cost(candidate, reference, tracks, half), turning, curvature
+
+    initial_cost = score(best)[0]
+    value = initial_cost
+    i = int(np.searchsorted(tr.times, best.rejoin['rejoin_s']))
+    tail = (tr.derivative(tr.times[i], 1), tr.derivative(tr.times[i], 2))
+    count = len(best.durations)-(len(tr.durations)-i)
+    original_time = best.rejoin['patch_s']
+    updates = 0
+    for scale in (1., .5):
+        if scale < 1. and best.rejoin['curvature'] < 5.:
+            break
+        controls = best.control_points[:count]
+        knots = np.vstack((controls[:, 0], controls[-1, -1]))
+        for points, dt in joint_trials(knots, best.durations[:count], prediction, half, scale,
+                                       best.rejoin['curvature'] > 5.):
+            guide = SimpleNamespace(optimized_knots=points, durations=dt)
+            try:
+                patch = MovingTrajectory(guide, search_scene, *head, end_va=tail, heads=(1.,))
+                candidate = splice(patch, tr, i)
+            except (ValueError, np.linalg.LinAlgError):
+                continue
+            if not clear(candidate):
+                continue
+            if not best_cost[0] and not prediction.clear(candidate, 0., candidate.total_time,
+                                                        half+.035, rolling=False):
+                continue
+            cost, turning, curvature = score(candidate)
+            if cost < value:
+                candidate.rejoin = dict(best.rejoin, **candidate.rejoin)
+                candidate.rejoin.update(turning=float(turning), curvature=curvature)
+                best, value = candidate, cost
+                updates += 1
+    best.rejoin.update(joint_before=float(initial_cost), joint_after=float(value),
+                       joint_updates=updates, joint_time_change_s=best.rejoin['patch_s']-original_time)
     return best

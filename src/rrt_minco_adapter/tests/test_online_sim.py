@@ -139,6 +139,11 @@ class OnlineTests(unittest.TestCase):
             prediction.box = (tr.derivative(15.)-prediction.velocity*10, [.2]*3)
             result = repair(tr, 5., sim.base, prediction, sim.half, 7)
             self.assertEqual(result.rejoin['method'], 'rrt_minco')
+            if prediction.velocity.any():
+                self.assertLessEqual(result.rejoin['joint_after'], result.rejoin['joint_before'])
+                json.dumps(result.rejoin, allow_nan=False)
+            else:
+                self.assertNotIn('joint_updates', result.rejoin)
             self.assertGreater(result.rejoin['rrt_nodes'], 2)
             route = result.rejoin['rrt_route']
             np.testing.assert_allclose(route[0], tr.derivative(5.))
@@ -278,3 +283,41 @@ class OnlineTests(unittest.TestCase):
             self.assertGreater(h['speed_mps'], .01)
             self.assertLess(max(h['pva_errors']), 1e-6)
             self.assertGreater(h['rrt_nodes'], 2)
+
+    def test_joint_search_changes_space_and_time_without_moving_endpoints(self):
+        from local_repair import joint_trials
+        p = Predictor()
+        p.velocity = np.array([0., .1, 0.])
+        p.box = ([1., -.6, .5], [.2]*3)
+        knots = np.array([[0.,0.,.5], [1.,0.,.5], [2.,0.,.5]])
+        dt = np.array([6., 6.])
+        trials = list(joint_trials(knots, dt, p, np.array([.28,.28,.225]), 1., False))
+        for points, durations in trials:
+            np.testing.assert_array_equal(points[[0,-1]], knots[[0,-1]])
+            self.assertTrue((durations > 0).all())
+        offsets = [(q[1,1], t[0]-dt[0]) for q,t in trials]
+        self.assertTrue(any(y < 0 and d < 0 for y,d in offsets))
+        self.assertTrue(any(y > 0 and d > 0 for y,d in offsets))
+        self.assertFalse(list(joint_trials(knots[:2], dt[:1], p, np.zeros(3), 1., False)))
+
+    def test_joint_cost_uses_physical_jerk_and_time_of_encounter(self):
+        from types import SimpleNamespace
+        from scipy.spatial import cKDTree
+        from local_repair import motion_cost
+        # x = u^3, integral of squared physical jerk = 36 / T^5.
+        points = np.zeros((33, 3))
+        points[:, 0] = np.linspace(0., 1., len(points))**3
+        c = np.zeros((1,6,3))
+        c[0,3,0] = 1.
+        ref = cKDTree(points)
+        p = Predictor()
+        p.velocity = np.array([0., 1., 0.])
+        p.box = ([.125,-1.,0.], [.02]*3)
+        risk = []
+        for duration in (2., 4.):
+            tr = SimpleNamespace(coefficients=c, points=points, durations=np.array([duration]),
+                                 times=np.array([0., duration]))
+            base = motion_cost(tr, ref, (), np.zeros(3))
+            self.assertAlmostEqual(base, 72./duration**5)
+            risk.append(motion_cost(tr, ref, (p,), np.zeros(3))-base)
+        self.assertGreater(risk[0], risk[1])
