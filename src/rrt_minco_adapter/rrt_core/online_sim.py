@@ -11,6 +11,7 @@ SCENARIOS = ('clear', 'box', 'low', 'blocked', 'remove', 'moving', 'multi', 'suc
              'accelerate', 'stop', 'turn', 'variable') + RANDOM_CASES
 DT = .1
 BRAKE = 3.
+WAIT_LOOKAHEAD = .5
 LEAD_TICKS = 14
 HORIZON = 12.
 REPLAN_WINDOW = 9.  # Nominal trigger at 0.2 m/s with a stationary obstacle.
@@ -84,9 +85,9 @@ def trigger_window(velocity, obstacle_velocity):
     return min(HORIZON, reserve+(REPLAN_WINDOW-reserve)*speed/.2)
 
 
-def braking_progress(seconds):
-    u = min(1., seconds/BRAKE)
-    return BRAKE*(u-u**3+.5*u**4)
+def braking_progress(seconds, duration=BRAKE):
+    u = min(1., seconds/duration)
+    return duration*(u-u**3+.5*u**4)
 
 
 def interval_free(traj, scene, begin, end):
@@ -275,6 +276,7 @@ class Simulation:
         self.handovers = []
         self.peak_obstacle_speed = 0.
         self.brakes = 0
+        self.events = []
 
     def request(self, moving):
         self.attempts += 1
@@ -319,21 +321,36 @@ class Simulation:
                 return None, time.monotonic()-start, str(error)
         self.pending = self.pool.submit(compute)
 
-    def brake_clear(self, begin):
-        if begin+BRAKE/2 >= self.current.total_time:
-            return False
-        if self.current.acceleration_bound+1.5*self.current.velocity_bound/BRAKE > .8:
-            return False
-        return self.stop_interval_clear(begin, 0., begin-self.elapsed)
+    def wait_clear(self, point, delay=0.):
+        # The vehicle is stationary. Recheck the entire short waiting interval
+        # against each swept box, including motion between observation ticks.
+        for p in self.tracks.values():
+            center, size = p.sweep(delay, delay+WAIT_LOOKAHEAD)
+            if np.all(abs(point-center) <= np.asarray(size)/2+self.half):
+                return False
+        return True
 
-    def stop_interval_clear(self, start, spent, delay):
+    def brake_duration(self, begin):
+        delay = begin-self.elapsed
+        for duration in (BRAKE, 2., 1.):
+            stop = begin+duration/2
+            if stop >= self.current.total_time:
+                continue
+            if self.current.acceleration_bound+1.5*self.current.velocity_bound/duration > .8:
+                continue
+            if (self.stop_interval_clear(begin, 0., delay, duration)
+                    and self.wait_clear(self.current.derivative(stop), delay+duration)):
+                return duration
+        return None
+
+    def stop_interval_clear(self, start, spent, delay, duration=BRAKE):
         # Bound each portion of the braking curve against the box swept
         # during that same time interval, including any handover delay.
         def check(p, t, end):
             sweep = Predictor()
             sweep.box = p.sweep(delay+t-spent, delay+end-spent)
-            if sweep.clear(self.current, start+braking_progress(t),
-                           start+braking_progress(end), self.half):
+            if sweep.clear(self.current, start+braking_progress(t, duration),
+                           start+braking_progress(end, duration), self.half):
                 return True
             # Refine overlapping swept boxes only. Both halves must clear.
             if not p.moving or end-t <= .05:
@@ -342,7 +359,7 @@ class Simulation:
             return check(p, t, mid) and check(p, mid, end)
 
         for p in self.tracks.values():
-            if not check(p, spent, BRAKE):
+            if not check(p, spent, duration):
                 return False
         return True
 
@@ -376,17 +393,32 @@ class Simulation:
             return min(conflicts, key=contact)
         return conflicts[0] if conflicts else (None, 0.)
 
-    def brake(self):
+    def event(self, reason):
+        self.events.append(dict(time_s=round(self.tick*DT, 2), reason=reason))
+
+    def conflict_stop(self, reason):
         if self.pending:
             self.pending.cancel()
             self.pending = None
-        if not self.brake_clear(self.elapsed):
-            self.phase, self.error = 'CONFLICT', 'No certified stopping prefix'
+        self.event(reason)
+        self.phase, self.error = 'CONFLICT', reason
+
+    def brake(self, reason):
+        if self.pending:
+            self.pending.cancel()
+            self.pending = None
+        self.error = reason
+        self.event(reason)
+        duration = self.brake_duration(self.elapsed)
+        if duration is None:
+            self.conflict_stop(reason+'; no certified braking and waiting interval')
             return
+        self.event('Braking for %.1f s' % duration)
         self.brakes += 1
         self.phase = 'BRAKE'
         self.brake_start, self.brake_tick = self.elapsed, self.tick
-        self.stop = self.elapsed+BRAKE/2
+        self.brake_time = duration
+        self.stop = self.elapsed+duration/2
         self.request(False)
 
     def accept(self, moving):
@@ -395,19 +427,30 @@ class Simulation:
         self.costs.append(cost)
         if new is None:
             return False
-        # Validate the latest observation, even when it changed during the solve.
-        errors = [np.linalg.norm(new.derivative(0, d) -
-                  (self.current.derivative(self.elapsed, d) if moving or d == 0 else 0.))
-                  for d in range(3)]
-        if max(errors) > 1e-6 or not self.clear(new, 0., new.total_time, self.half):
-            self.error = 'Rejected stale or discontinuous replacement'
-            return False
-        self.handovers.append(dict(time_s=self.tick*DT, speed_mps=float(np.linalg.norm(new.derivative(0,1))),
-                                   threat=self.threat, window_s=self.window,
-                                   pva_errors=list(map(float, errors)), **getattr(new, "rejoin", {})))
-        self.current, self.elapsed, self.phase = new, 0., 'TRACK'
-        self.switches += 1
-        return True
+        # All alternatives share this handover epoch. Never reuse a stale
+        # candidate after braking or at a different position/velocity.
+        rejected = []
+        for index, candidate in enumerate((new, *getattr(new, 'backups', ()))):
+            errors = [np.linalg.norm(candidate.derivative(0, d) -
+                      (self.current.derivative(self.elapsed, d) if moving or d == 0 else 0.))
+                      for d in range(3)]
+            if not np.isfinite(errors).all() or max(errors) > 1e-6:
+                rejected.append('discontinuous')
+                continue
+            if not self.clear(candidate, 0., candidate.total_time, self.half):
+                rejected.append('predicted collision')
+                continue
+            if index:
+                self.event('Selected backup %d after %s' % (index, ', '.join(rejected)))
+            self.handovers.append(dict(time_s=self.tick*DT, backup_index=index,
+                                       speed_mps=float(np.linalg.norm(candidate.derivative(0,1))),
+                                       threat=self.threat, window_s=self.window,
+                                       pva_errors=list(map(float, errors)), **getattr(candidate, "rejoin", {})))
+            self.current, self.elapsed, self.phase = candidate, 0., 'TRACK'
+            self.switches += 1
+            return True
+        self.error = 'Rejected replacement(s): '+', '.join(rejected)
+        return False
 
     def frame(self, tick):
         if self.random_world is not None:
@@ -432,39 +475,43 @@ class Simulation:
             self.threat, self.window = self.conflict()
             if self.threat is not None:
                 join = self.elapsed+LEAD_TICKS*DT
-                if clear(tr, self.elapsed, join, self.half) and self.brake_clear(join):
+                if clear(tr, self.elapsed, join, self.half) and self.brake_duration(join) is not None:
                     self.request(True)
                     self.phase = 'REPLAN'
                 else:
-                    self.brake()
+                    self.brake('Unsafe approach or braking at planned handover')
         elif self.phase == 'REPLAN':
-            if not clear(tr, self.elapsed, self.join, self.half):
-                self.brake()
-            elif self.elapsed >= self.join-1e-8:
+            if self.elapsed >= self.join-1e-8:
                 if not self.pending.done():
-                    self.error = 'Missed moving handover deadline'
-                    self.brake()
+                    self.brake('Missed moving handover deadline')
                 elif not self.accept(True):
-                    self.brake()
-        elif self.phase in ('HOLD', 'WAIT', 'BRAKE') and changed:
-            if self.phase == 'BRAKE':
-                if not self.stop_interval_clear(self.brake_start, (self.tick-self.brake_tick)*DT, 0.):
-                    self.phase, self.error = 'CONFLICT', 'Stopping path obstructed'
-                    return
-            if self.phase == 'HOLD' or not self.visible:
-                if self.pending:
-                    self.pending.cancel()
-                self.request(False)
-                if self.phase == 'HOLD':
-                    self.phase = 'WAIT'
+                    self.brake(self.error)
+            elif not clear(tr, self.elapsed, self.join, self.half):
+                self.brake('Approach to handover obstructed')
+            elif self.brake_duration(self.join) is None:
+                self.brake('Braking reserve lost at future handover')
+        elif self.phase == 'BRAKE':
+            spent = (self.tick-self.brake_tick)*DT
+            if not self.stop_interval_clear(self.brake_start, spent, 0., self.brake_time):
+                self.conflict_stop('Stopping path obstructed')
+                return
+        if self.phase == 'CONFLICT':
+            return
         if self.phase == 'BRAKE':
             spent = (self.tick-self.brake_tick+1)*DT
-            self.elapsed = self.brake_start+braking_progress(spent)
-            if spent >= BRAKE:
+            self.elapsed = self.brake_start+braking_progress(spent, self.brake_time)
+            if spent >= self.brake_time:
                 self.phase = 'WAIT' if self.pending else 'HOLD'
-        elif self.phase == 'WAIT' and self.pending.done():
-            if not self.accept(False):
-                self.phase = 'HOLD'
+        elif self.phase in ('WAIT', 'HOLD'):
+            if not self.wait_clear(tr.derivative(self.elapsed)):
+                self.conflict_stop((self.error+'; ' if self.error else '')+'Waiting point threatened')
+                return
+            if self.phase == 'HOLD' and changed:
+                self.request(False)
+                self.phase = 'WAIT'
+            if self.phase == 'WAIT' and self.pending.done():
+                if not self.accept(False):
+                    self.phase = 'HOLD'
         elif self.phase in ('TRACK', 'REPLAN'):
             self.elapsed = min(self.elapsed+DT, self.current.total_time)
             if self.elapsed >= self.current.total_time:

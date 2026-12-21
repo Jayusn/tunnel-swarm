@@ -83,6 +83,14 @@ def view(s):
                                        for key, p in s.tracks.items())
     if s.phase == 'REPLAN':
         status.text += '\nTrigger #%d   %.1f s' % (s.threat, s.window)
+    if s.phase == 'CONFLICT':
+        status.text += '\nSTOP: '+s.error
+    elif s.phase in ('HOLD', 'WAIT'):
+        status.text += '\nHolding position, checking clearance'
+    elif s.phase == 'BRAKE':
+        status.text += '\nBraking %.1f s' % s.brake_time
+    elif s.handovers and s.handovers[-1]['backup_index']:
+        status.text += '\nFollowing backup RRT route'
     objects.append(status)
     return MarkerArray(markers=objects)
 
@@ -105,7 +113,7 @@ def summary(s):
     jerk = np.diff(points, n=3, axis=0)/DT**3
     return dict(scenario=s.case, phase=s.phase, sim_seconds=round(s.tick*DT, 2),
                 replans=s.attempts, switches=s.switches, planning_seconds=s.costs,
-                handovers=s.handovers, brakes=s.brakes, peak_obstacle_speed_mps=s.peak_obstacle_speed,
+                events=s.events, handovers=s.handovers, brakes=s.brakes, peak_obstacle_speed_mps=s.peak_obstacle_speed,
                 sampled_box_margin_m=float(margin) if np.isfinite(margin) else None,
                 length_m=float(np.linalg.norm(steps, axis=1).sum()),
                 sampled_peak_curvature=peak_curvature(points),

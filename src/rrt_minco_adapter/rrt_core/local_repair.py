@@ -131,6 +131,7 @@ def repair(tr, join, scene, prediction, half, seed, others=()):
     encounter = times[margin.argmin()]-join
     best, best_cost = None, (True, np.inf)
     routes = []
+    certified = {}
 
     def evaluate(path, fit, allow_delay=True):
         nonlocal best, best_cost
@@ -153,12 +154,16 @@ def repair(tr, join, scene, prediction, half, seed, others=()):
             roomy = not dynamic or prediction.clear(candidate, 0., candidate.total_time,
                                                      half+.035, rolling=False)
             cost = (not roomy, cost)
-            if cost < best_cost:
-                candidate.rejoin.update(method='rrt_minco', rrt_seed=stats['seed'],
+            # Keep the best certified fit per tree, not duplicates of a single route.
+            key = stats['seed']
+            if key not in certified or cost < certified[key][0]:
+                candidate.rejoin.update(method='rrt_minco', rrt_seed=key,
                                         turning=float(turning), curvature=curvature,
                                         keeps_suffix=bool(i < len(tr.durations)),
                                         rrt_nodes=stats['nodes'], delay_s=delay,
                                         rrt_route=np.asarray(route).tolist())
+                certified[key] = (cost, candidate)
+            if cost < best_cost:
                 best, best_cost = candidate, cost
             if roomy:
                 break
@@ -227,7 +232,8 @@ def repair(tr, join, scene, prediction, half, seed, others=()):
             dense[::2] = points
             dense[1::2] = (points[:-1]+points[1:])/2
             evaluate(routes[-1], (dense, np.repeat(durations/2, 2), heads))
-        if best is not None and not best_cost[0] and best.rejoin['turning'] < 1.5 and best.rejoin['curvature'] < 2.:
+        if (best is not None and not best_cost[0] and best.rejoin['turning'] < 1.5
+                and best.rejoin['curvature'] < 2. and (not dynamic or len(certified) >= 2)):
             break
 
     # Use corridor-constrained waypoint optimization for difficult turns.
@@ -246,7 +252,12 @@ def repair(tr, join, scene, prediction, half, seed, others=()):
             continue
         evaluate(path, sparse_fit(guide.optimized_knots))
         evaluate(path, (guide.optimized_knots, guide.durations, None))
-    if best is None or not dynamic:
+    if best is None:
+        return None
+    backups = [c for _, c in sorted(certified.values(), key=lambda entry: entry[0])
+               if c is not best][:3]
+    if not dynamic:
+        best.backups = backups
         return best
 
     # Refine the winning RRT patch at two scales. Keep the original as an
@@ -291,6 +302,7 @@ def repair(tr, join, scene, prediction, half, seed, others=()):
                 candidate.rejoin.update(turning=float(turning), curvature=curvature)
                 best, value = candidate, cost
                 updates += 1
+    best.backups = backups
     best.rejoin.update(joint_before=float(initial_cost), joint_after=float(value),
                        joint_updates=updates, joint_time_change_s=best.rejoin['patch_s']-original_time)
     return best

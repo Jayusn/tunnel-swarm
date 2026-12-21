@@ -417,3 +417,64 @@ class OnlineTests(unittest.TestCase):
         self.assertLessEqual(np.linalg.norm(xy-sim.initial.derivative(mid*DT)[:2]), .011)
         self.assertFalse(world.free(0, np.array([-1.8,-1.5,.4]), np.array([-1.1,-1.5,.4])))
         self.assertFalse(world.free(0, np.array([5.,2.,.4]), np.array([5.99,2.,.4])))
+
+    def test_backup_must_pass_live_checks_at_same_handover(self):
+        from copy import copy
+        sim = Simulation(self.data, 'clear')
+        self.addCleanup(sim.pool.shutdown)
+        primary, wrong, backup = [copy(sim.initial) for _ in range(3)]
+        wrong.derivative = lambda t, d=0: np.ones(3)
+        primary.backups = [wrong, backup]
+        sim.pending = Future()
+        sim.pending.set_result((primary, .02, ''))
+        with patch.object(sim, 'clear', side_effect=lambda tr,*args: tr is backup) as check:
+            self.assertTrue(sim.accept(True))
+            self.assertEqual(check.call_count, 2)
+        self.assertIs(sim.current, backup)
+        self.assertEqual(sim.handovers[0]['backup_index'], 2)
+        self.assertIn('discontinuous', sim.events[-1]['reason'])
+
+    def test_lost_braking_reserve_stops_before_handover(self):
+        sim = Simulation(self.data, 'clear')
+        self.addCleanup(sim.pool.shutdown)
+        sim.phase, sim.join, sim.pending = 'REPLAN', 1.4, Future()
+        old = sim.pending
+        with patch.object(sim, 'brake_duration', side_effect=[None, 2.]):
+            sim.advance()
+        self.assertTrue(old.cancelled())
+        self.assertEqual((sim.phase, sim.brake_time), ('BRAKE', 2.))
+        self.assertLess(sim.elapsed, 1.4)
+        self.assertIn('reserve', sim.events[-2]['reason'])
+
+    def test_waiting_point_is_rechecked_when_obstacle_approaches(self):
+        sim = Simulation(self.data, 'clear')
+        self.addCleanup(sim.pool.shutdown)
+        sim.phase, sim.pending = 'WAIT', Future()
+        with patch('online_sim.observations', side_effect=[
+                {0: ([.6,0.,.5],[.2]*3)}, {0: ([.55,0.,.5],[.2]*3)}]):
+            sim.advance()
+            self.assertEqual(sim.phase, 'WAIT')
+            sim.advance()
+        self.assertEqual(sim.phase, 'CONFLICT')
+        self.assertIn('Waiting point', sim.error)
+        self.assertIsNone(sim.pending)
+        np.testing.assert_array_equal(sim.trace[-1], sim.trace[0])
+
+    def test_rejected_route_error_survives_failed_brake(self):
+        sim = Simulation(self.data, 'clear')
+        self.addCleanup(sim.pool.shutdown)
+        sim.phase, sim.join, sim.pending = 'REPLAN', 0., Future()
+        sim.pending.set_result((None, .1, 'No RRT connection'))
+        with patch.object(sim, 'brake_duration', return_value=None):
+            sim.advance()
+        self.assertEqual(sim.phase, 'CONFLICT')
+        self.assertIn('No RRT connection', sim.error)
+        self.assertIn('braking', sim.error)
+
+    def test_shorter_stop_only_when_dynamic_limits_allow(self):
+        sim = Simulation(self.data, 'clear')
+        self.addCleanup(sim.pool.shutdown)
+        with patch.object(sim, 'stop_interval_clear', side_effect=lambda a,b,c,d: d < 3.):
+            self.assertEqual(sim.brake_duration(5.), 2.)
+            sim.current.acceleration_bound = .8
+            self.assertIsNone(sim.brake_duration(5.))

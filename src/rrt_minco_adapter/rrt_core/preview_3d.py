@@ -158,6 +158,7 @@ def plan_trajectory(data, z_max=1.2, seed=7, start=(0., 0., .5),
         # Reuse the original bidirectional RRT* sampler in two local domains.
         # Restrict random draws only. All edges and curves use full-map checks.
         best, best_length = None, math.inf
+        alternatives = []
         direct = math.dist(start, goal)
         for attempt, margin in enumerate((.6, 1.2, .6, 1.2)):
             # A detour above 30% triggers another sample, never a rejection.
@@ -173,9 +174,11 @@ def plan_trajectory(data, z_max=1.2, seed=7, start=(0., 0., .5),
             except (RuntimeError, ValueError, np.linalg.LinAlgError):
                 continue
             length = np.linalg.norm(np.diff(candidate.points, axis=0), axis=1).sum()
+            alternatives.append(candidate)
             if length < best_length:
                 best, best_length = candidate, length
         if best is not None:
+            best.backups = [c for c in alternatives if c is not best]
             return best
 
     # Keep the whole workspace available if a local passage cannot be found.

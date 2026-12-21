@@ -38,6 +38,7 @@ def run(sim, case):
                 sampled_clearance_violation=bool(gap <= 0.),
                 sampled_box_margin_m=round(gap, 5) if np.isfinite(gap) else '',
                 switches=sim.switches, brakes=sim.brakes,
+                backup_switches=sum(h['backup_index'] > 0 for h in sim.handovers),
                 local=sum(h.get('keeps_suffix', False) for h in sim.handovers),
                 retimed=sum(h.get('delay_s', 0.) > 0. for h in sim.handovers),
                 max_pva_error=max((max(h['pva_errors']+h.get('rejoin_errors', []))
