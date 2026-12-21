@@ -4,10 +4,12 @@ import numpy as np
 from scipy.spatial import cKDTree
 
 from local_rrt_core import plan
-from minco_trajectory import coefficient_map, bernstein_map, bernstein_norm_bound, basis
+from trajectory_backend import build_trajectory
 
 
 class VoxelScene:
+    vertical_limit = .15
+
     def __init__(self, data, z_max=1.2, padding=0.):
         meta = data['scene']
         self.points = np.asarray(data['voxels'], dtype=float)
@@ -50,6 +52,35 @@ class VoxelScene:
         leave = np.minimum(1., (t+dt).min(axis=1))
         return not np.any(enter <= leave+1e-12)
 
+    def corridor(self, a, b):
+        """Separate the edge from inflated voxels using the segment/AABB SAT axes."""
+        a, b = np.asarray(a), np.asarray(b)
+        if not self.free(a, b):
+            raise ValueError('MINCO input edge collides')
+        # Bound the corridor first. Voxels outside this box cannot constrain it.
+        low = np.maximum(self.low, np.minimum(a, b)-.7)
+        high = np.minimum(self.high, np.maximum(a, b)+.7)
+        normals = np.vstack((np.eye(3), -np.eye(3)))
+        limits = np.r_[high, -low]
+        pts = self.nearby(low, high)
+        if not len(pts):
+            return normals, limits
+        # In addition to box faces, test edge x box axes for diagonal passes.
+        cross = np.cross(b-a, np.eye(3))
+        lengths = np.linalg.norm(cross, axis=1)
+        cross = cross[lengths > 1e-12]/lengths[lengths > 1e-12, None]
+        axes = np.vstack((normals, cross, -cross))
+        edge_max = np.maximum(axes@a, axes@b)
+        voxel_min = pts@axes.T - np.abs(axes)@self.half
+        gaps = voxel_min-edge_max
+        chosen = gaps.argmax(axis=1)
+        if np.any(gaps.max(axis=1) <= 1e-10):
+            raise ValueError('No separating plane for 3D MINCO corridor')
+        # Keep the tightest plane per direction and reserve 10% of the gap.
+        indices = np.unique(chosen)
+        offsets = [edge_max[i]+.9*gaps[chosen == i, i].min() for i in indices]
+        return np.vstack((normals, axes[indices])), np.r_[limits, offsets]
+
     def certified(self, controls, depth=0):
         low, high = controls.min(axis=0), controls.max(axis=0)
         if (np.all(low >= self.low) and np.all(high <= self.high)
@@ -65,30 +96,18 @@ class VoxelScene:
         return self.certified(np.array(left), depth+1) and self.certified(np.array(right[::-1]), depth+1)
 
 
-def solve(data, z_max=1.2, seed=7):
+def plan_trajectory(data, z_max=1.2, seed=7):
     scene = VoxelScene(data, z_max)
     start, goal = (0., 0., .5), (4., 4., .5)
     # Leave interpolation room around the polyline. Check the actual curve separately.
     search = VoxelScene(data, z_max, padding=.035)
     route, _ = plan(search, start, goal, seed=seed, iterations=6000, optimization_time=.35)
-    route = [route[0]] + [b for a, b in zip(route, route[1:]) if math.dist(a, b) > 1e-8]
-    # Fixed-knot MINCO-S3 in XYZ. Refine the guide if smoothing cuts a corner.
-    for subdivisions in (1, 2, 4, 8, 16):
-        knots = np.vstack([np.linspace(a, b, subdivisions, endpoint=False)
-                           for a, b in zip(route, route[1:])] + [goal])
-        times = np.linalg.norm(np.diff(knots, axis=0), axis=1)/.2
-        coeff = (coefficient_map(times) @ knots).reshape(-1, 6, 3)
-        controls = bernstein_map() @ coeff
-        if all(scene.certified(c) for c in controls):
-            scale = 1.
-            for c, dt in zip(controls, times):
-                v = 5*np.diff(c, axis=0)/dt
-                acc = 4*np.diff(v, axis=0)/dt
-                scale = max(scale, bernstein_norm_bound(v)/.2,
-                            bernstein_norm_bound(v[:, 2:])/.15,
-                            math.sqrt(bernstein_norm_bound(acc)/.8))
-            times *= scale*1.001
-            samples = np.vstack([np.array([basis(u) for u in np.linspace(0, 1, max(2, math.ceil(t/.05)+1))]) @ c
-                                 for c, t in zip(coeff, times)])
-            return samples, times.sum()
-    raise RuntimeError('3D MINCO curve could not be certified against occupied voxels and bounds')
+    return build_trajectory(route, scene, speed=.2, acceleration=.8,
+                            position_length_weight=1., position_speed_weight=1.,
+                            time_optimization=True, pair_search=True)
+
+
+def solve(data, z_max=1.2, seed=7):
+    trajectory = plan_trajectory(data, z_max, seed)
+    times = np.linspace(0., trajectory.total_time, math.ceil(trajectory.total_time/.05)+1)
+    return np.array([trajectory.sample(t)[0] for t in times]), trajectory.total_time

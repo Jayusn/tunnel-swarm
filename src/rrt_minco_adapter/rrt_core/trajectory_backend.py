@@ -22,7 +22,7 @@ def _blas_pools():
 def build_trajectory(path, scene, speed=.6, acceleration=.8, backend='minco', **options):
     """默认选择 MINCO；传 backend='bezier' 可显式运行旧后端作对照。
 
-    speed 单位 m/s，acceleration 单位 m/s²；path 使用米制二维坐标。
+    speed 单位 m/s，acceleration 单位 m/s²；MINCO 的 path 使用米制 XY 或 XYZ 坐标。
     options 中的转弯响应等参数只传给旧后端，MINCO 不使用这些参数。
     MINCO 求解失败时异常向上传递，让 /plan 返回失败，不自动换另一种后端。
     """

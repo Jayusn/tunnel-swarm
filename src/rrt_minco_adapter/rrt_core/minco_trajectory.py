@@ -1,4 +1,4 @@
-"""RRT 的 MINCO-S3 后端：把二维避障折线变成可以按时间跟踪的平滑轨迹。
+"""RRT 的 MINCO-S3 后端：把二维或三维避障折线变成可以按时间跟踪的平滑轨迹。
 
 建议阅读顺序：
 1. 先看 MincoTrajectory.__init__ 中的第 1～10 步，了解完整数据流。
@@ -6,8 +6,8 @@
 3. 然后看 corridor 和 certify_curve：曲线怎样保持避障。
 4. 最后看 sample：飞行程序怎样取出某一时刻的位置和速度。
 
-输入 path 是 RRT 输出的 [(x0,y0), ...]，单位为米；scene 提供障碍和安全余量。
-输出对象的 sample(t) 返回二维位置、速度；飞行高度由外部 ROS 程序保持。
+输入 path 是 RRT 输出的 XY 或 XYZ 坐标序列，单位为米；scene 提供障碍和安全余量。
+输出对象的 sample(t) 返回同维度的位置、速度。
 本文件只计算轨迹，不负责解锁、起飞或向 PX4 发送指令。
 
 这里的 S3 表示最小化三阶导数 jerk 的平方积分：
@@ -63,7 +63,7 @@ def basis(u, derivative=0):
     """生成多项式求值行向量；它乘系数矩阵即可得到位置或 u 的导数。
 
     derivative=0 时为 [1,u,u²,u³,u⁴,u⁵]；=1 时为 [0,1,2u,3u²,4u³,5u⁴]。
-    一次矩阵乘法同时算出 x、y 两个方向，避免分别写两套公式。
+    一次矩阵乘法同时算出所有坐标方向。
     """
     return np.array([0. if k < derivative else
                      math.factorial(k)/math.factorial(k-derivative)*u**(k-derivative)
@@ -74,7 +74,7 @@ def coefficient_map(durations):
     """建立“途经点位置 -> 最小 jerk 多项式系数”的线性映射 M。
 
     N 段轨迹对应 N+1 个途经点，每段每个方向有 6 个未知系数。
-    若 knots.shape=(N+1,2)，则 M @ knots 得到 (6N,2) 的 x/y 系数。
+    若 knots.shape=(N+1,D)，则 M @ knots 得到 (6N,D) 的系数。
     给定途经点和时长后，下列边界、连续性方程就确定最小 jerk 轨迹。
     """
     durations = np.asarray(durations, dtype=float)
@@ -126,8 +126,10 @@ def corridor(a, b, scene):
 
     二维中每条不等式代表一条直线的一侧；多条不等式的交集就是凸走廊。
     走廊包含原线段，并把每个障碍物挡在走廊外面。
-    scene.boxes 已经膨胀过，包含机体与跟踪余量，这里不重复膨胀。
+    二维矩形和三维体素均由场景负责膨胀，三维分离平面由体素场景生成。
     """
+    if len(a) == 3:
+        return scene.corridor(a, b)
     a, b = np.asarray(a), np.asarray(b)
     if not scene.free(a,b): raise ValueError('MINCO input edge collides')
     xmin,xmax,ymin,ymax = scene.bounds
@@ -208,7 +210,7 @@ class MincoTrajectory:
     """构造时完成整条轨迹的优化和认证，飞行时只调用 sample(t)。
 
     常用成员：
-      coefficients[i,k,:]：第 i 段 u**k 的二维系数，形状 (N,6,2)。
+      coefficients[i,k,:]：第 i 段 u**k 的系数，形状 (N,6,D)。
       durations[i]：第 i 段实际执行时间，单位秒。
       times[i]：第 i 段的累计起始时间；total_time 为整条轨迹时间。
       points / s：显示用的离散点 / 其累计折线长度，用于预览和统计。
@@ -230,8 +232,9 @@ class MincoTrajectory:
         self.improve_initial=bool(improve_initial)
         self.position_length_weight = float(position_length_weight)
         path = np.asarray(path, dtype=float)
-        if path.ndim != 2 or path.shape[1] != 2 or len(path)<2 or not np.isfinite(path).all():
-            raise ValueError('MINCO needs a finite Nx2 path')
+        if (path.ndim != 2 or path.shape[1] not in (2, 3) or path.shape[1]*2 != len(scene.bounds)
+                or len(path)<2 or not np.isfinite(path).all()):
+            raise ValueError('MINCO needs a finite Nx2 or Nx3 path matching scene bounds')
         # 第 1 步：整理 RRT 引导点。
         # 跳过重复点，并将每条边至少分成两段，长边按不超过约 0.7m 细分。
         # 新增内部点给优化器提供调整空间；起终点固定，其余点允许在走廊内移动。
@@ -487,7 +490,8 @@ class MincoTrajectory:
         for c, T in zip(self.control_points, self.durations):
             v = 5*np.diff(c, axis=0)/T
             a = 4*np.diff(v, axis=0)/T
-            values.append(max(bernstein_norm_bound(v)/speed,
+            vertical = bernstein_norm_bound(v[:, 2:])/self.vertical_limit if v.shape[1] == 3 else 0.
+            values.append(max(vertical, bernstein_norm_bound(v)/speed,
                               math.sqrt(bernstein_norm_bound(a)/acceleration)))
         return np.asarray(values)
 
@@ -524,29 +528,34 @@ class MincoTrajectory:
     def _fit_impl(self, guides, corridors, durations, scene, speed, acceleration, warm_knots):
         """给定时间分配，复用原来的位置优化、连续避障认证和动力学缩放。"""
         n = len(durations)
+        dim = guides.shape[1]
+        if dim == 3:
+            self.vertical_limit = scene.vertical_limit
+            if not math.isfinite(self.vertical_limit) or self.vertical_limit <= 0:
+                raise ValueError('Invalid vertical speed limit')
         # mapping[i]：全部途经点 -> 第 i 段 6 个幂基系数，形状 (6,N+1)。
         mapping = coefficient_map(durations).reshape(n,6,n+1)
         # controls[i]：全部途经点 -> 第 i 段 6 个 Bernstein 控制点。
         # einsum 相当于对每一段做“转换矩阵 @ mapping[i]”。
         self._mark_fit_stage('corridor_constraints')
         controls = np.einsum('ij,pjk->pik',bernstein_map(),mapping)
-        # 起终点不参与优化：fixed 是它们对控制点位置的固定贡献，形状 (N,6,2)。
+        # 起终点不参与优化：fixed 是它们对控制点位置的固定贡献，形状 (N,6,D)。
         # free_map 是内部 N-1 个可移动途经点对控制点的映射。
         fixed = controls[:,:,[0,-1]]@guides[[0,-1]]
         free_map = controls[:,:,1:-1]
         # 第 3 步：把“每段 6 个控制点都在该段走廊里”展开成线性不等式。
-        # 未知数按 [x1,y1,x2,y2,...] 排列；起终点的贡献移到不等式右侧。
+        # 未知数按途经点逐个展开所有坐标；起终点的贡献移到不等式右侧。
         rows=[]; upper=[]
         original_rows=sum(6*len(limits) for normals,limits in corridors)
         for i,(normals,limits) in enumerate(corridors):
             if getattr(self,'compact_constraints',True):
                 normals,limits=compact_halfspaces(normals,limits)
-            rows.append(np.einsum('kj,li->klji',free_map[i],normals).reshape(-1,2*(n-1)))
+            rows.append(np.einsum('kj,li->klji',free_map[i],normals).reshape(-1,dim*(n-1)))
             upper.append((limits[None,:]-fixed[i]@normals.T).ravel())
         constraint = np.concatenate(rows)
         upper = np.concatenate(upper)
         self.fit_diagnostics.update(constraints_before=original_rows,constraints_after=len(upper),
-            position_variables=2*(n-1),position_ftol=getattr(self,'position_ftol',1e-8))
+            position_variables=dim*(n-1),position_ftol=getattr(self,'position_ftol',1e-8))
         # 汇总后的避障条件：constraint @ 内部点坐标 <= upper。
 
         # 第 4 步：构造最小 jerk 二次目标。
@@ -562,7 +571,7 @@ class MincoTrajectory:
         energy = .5*(energy+energy.T)
         # energy 是“所有途经点坐标 -> jerk 能量”的二次型矩阵。
         # 固定起终点后，剩余目标为 sum(q*(H@q)) + 2*sum(q*linear) + 常数。
-        # q 是内部途经点的二维坐标，H 为下面的 hessian。
+        # q 是内部途经点的坐标，H 为下面的 hessian。
         hessian = energy[1:-1,1:-1]
         linear = energy[1:-1][:,[0,-1]]@guides[[0,-1]]
         # 第 5 步：改善数值条件，再求解二次规划（QP）。
@@ -572,7 +581,7 @@ class MincoTrajectory:
         # 这只改变优化变量的表示方式，不改变原来的目标最优解和可行范围。
         self._mark_fit_stage('qp_conditioning')
         factor=cholesky(hessian,lower=True)
-        transform=np.kron(solve_triangular(factor.T,np.eye(n-1)),np.eye(2))
+        transform=np.kron(solve_triangular(factor.T,np.eye(n-1)),np.eye(dim))
         center=solve(hessian,-linear,assume_a='pos').ravel()
         transformed=constraint@transform
         shifted=upper-constraint@center
@@ -600,8 +609,8 @@ class MincoTrajectory:
         self._mark_fit_stage('feasibility_lp')
         if initial is None:
             self.fit_diagnostics['lp_called'] = True
-            feasible = linprog(np.zeros(2*(n-1)), A_ub=constraint, b_ub=upper,
-                               bounds=[(None,None)]*(2*(n-1)), method='highs')
+            feasible = linprog(np.zeros(dim*(n-1)), A_ub=constraint, b_ub=upper,
+                               bounds=[(None,None)]*(dim*(n-1)), method='highs')
             if not feasible.success:
                 raise ValueError('MINCO safe-corridor problem infeasible; replan required')
             initial = feasible.x
@@ -630,20 +639,28 @@ class MincoTrajectory:
             speed_weights=np.repeat(durations,24)*weights/float(np.sum(durations))
             energy_reference = max(float(np.sum(guides*(energy@guides))),1e-12)
             length_reference = max(float(np.linalg.norm(np.diff(guides,axis=0),axis=1).sum()),1e-12)
+            def speed_cost(positions):
+                cost, grad = speed_penalty_value_gradient(positions, velocity_map, speed_weights, speed)
+                if dim == 3:
+                    vz_cost, vz_grad = speed_penalty_value_gradient(
+                        positions[:, 2:], velocity_map, speed_weights, self.vertical_limit)
+                    cost += vz_cost
+                    grad[:, 2:] += vz_grad
+                return cost, grad
+
             @counted
             def objective(z):
-                positions = np.vstack((guides[0],(center+transform@z).reshape(-1,2),guides[-1]))
+                positions = np.vstack((guides[0],(center+transform@z).reshape(-1,dim),guides[-1]))
                 length, gradient = curve_length_value_gradient(positions,derivative_map,weights)
                 value = float(z@z)/energy_reference + length_weight*length/length_reference
                 jac = 2*z/energy_reference + length_weight/length_reference*(transform.T@gradient[1:-1].ravel())
                 if speed_weight:
-                    penalty,penalty_grad=speed_penalty_value_gradient(positions,velocity_map,speed_weights,speed)
+                    penalty,penalty_grad=speed_cost(positions)
                     value+=speed_weight*penalty
                     jac+=speed_weight*(transform.T@penalty_grad[1:-1].ravel())
                 return value,jac
-            initial_positions=np.vstack((guides[0],(center+transform@initial).reshape(-1,2),guides[-1]))
-            self.fit_diagnostics['speed_penalty_before']=speed_penalty_value_gradient(
-                initial_positions,velocity_map,speed_weights,speed)[0]
+            initial_positions=np.vstack((guides[0],(center+transform@initial).reshape(-1,dim),guides[-1]))
+            self.fit_diagnostics['speed_penalty_before']=speed_cost(initial_positions)[0]
             # 从可行 LP 解沿直线朝引导点/无约束最小 jerk 解移动。
             # 线性约束直接给出最大可行步长，且只采用目标更低的初值。
             initial_value=objective(initial)[0]
@@ -669,9 +686,8 @@ class MincoTrajectory:
             self.fit_diagnostics.update(position_length_weight=length_weight,
                 objective=('normalized jerk + curve length + speed excess' if speed_weight else 'normalized jerk + curve length'),
                 speed_penalty_weight=speed_weight,speed_penalty_limit_mps=speed,
-                speed_penalty_after=speed_penalty_value_gradient(
-                    np.vstack((guides[0],(center+transform@result.x).reshape(-1,2),guides[-1])),
-                    velocity_map,speed_weights,speed)[0],
+                speed_penalty_after=speed_cost(
+                    np.vstack((guides[0],(center+transform@result.x).reshape(-1,dim),guides[-1])))[0],
                 jerk_reference=energy_reference,
                 length_reference_m=length_reference, length_quadrature_nodes_per_piece=24)
         else:
@@ -690,7 +706,7 @@ class MincoTrajectory:
         # 第 6 步：变回真实途经点坐标，得到最终的五次多项式和控制点。
         self._mark_fit_stage('corridor_verification')
         optimized=center+transform@result.x
-        knots = np.vstack((guides[0],optimized.reshape(-1,2),guides[-1]))
+        knots = np.vstack((guides[0],optimized.reshape(-1,dim),guides[-1]))
         self.optimized_knots = knots.copy()
         self.coefficients = mapping@knots
         self.control_points = controls@knots
@@ -704,7 +720,7 @@ class MincoTrajectory:
         if not all(certify_curve(c,scene) for c in self.control_points):
             raise ValueError('MINCO continuous collision certificate failed')
         self._mark_fit_stage('dynamics_and_scaling')
-        vmax=amax=0.
+        vmax=amax=vzmax=0.
         raw_vmax=raw_amax=0.
         piece_bounds=[]
         # 第 8 步：计算真实时间下速度、加速度的保守上界。
@@ -723,13 +739,18 @@ class MincoTrajectory:
             piece_bounds.append(dict(segment=len(piece_bounds),
                 raw_velocity_bound=old_v, velocity_bound=v,
                 raw_acceleration_bound=old_a, acceleration_bound=a))
+            if dim == 3:
+                vz = bernstein_norm_bound(velocity[:, 2:])
+                piece_bounds[-1]['vertical_velocity_bound'] = vz
+                vzmax = max(vzmax, vz)
         # 第 9 步：统一拉长时间，不改变已经认证过的几何形状。
         # 时长乘 k 后，速度除以 k，加速度除以 k²，jerk 能量除以 k⁵。
         # k 至少为 1，并额外保留 0.1% 数值余量；这是限速缩放，不是最短时间优化。
-        self.time_stretch=max(1.,vmax/speed,math.sqrt(amax/acceleration))*1.001
+        vertical_ratio = vzmax/self.vertical_limit if dim == 3 else 0.
+        self.time_stretch=max(1.,vertical_ratio,vmax/speed,math.sqrt(amax/acceleration))*1.001
         self.dynamics_certificate=dict(method='Bernstein subdivision', depth=4,
             unscaled_segment_bounds=piece_bounds,
-            coarse_time_stretch=max(1.,raw_vmax/speed,math.sqrt(raw_amax/acceleration))*1.001,
+            coarse_time_stretch=max(1.,vertical_ratio,raw_vmax/speed,math.sqrt(raw_amax/acceleration))*1.001,
             tight_time_stretch=self.time_stretch)
         self.fit_diagnostics['dynamics_certificate']=self.dynamics_certificate
         self.durations=durations*self.time_stretch
@@ -748,6 +769,12 @@ class MincoTrajectory:
                                       velocity_valid=True, acceleration_valid=True,
                                       speed_limit_mps=float(speed),
                                       acceleration_limit_mps2=float(acceleration))
+        if dim == 3:
+            self.vertical_bound = vzmax/self.time_stretch
+            if not self.vertical_bound <= self.vertical_limit+1e-9:
+                raise ValueError('MINCO vertical velocity verification failed')
+            self.constraint_checks.update(vertical_bound_mps=self.vertical_bound,
+                                          vertical_limit_mps=self.vertical_limit)
         # 第 10 步：生成预览和长度统计用的离散点。
         # 采样间距由时长和速度上限估算，约不大于 2cm；不是沿弧长严格等距采样。
         # s[-1] 是采样折线长度近似值；真实飞行参考仍通过 sample(t) 求多项式得到。
@@ -774,13 +801,13 @@ class MincoTrajectory:
         return basis(u,order)@self.coefficients[i]/self.durations[i]**order
 
     def sample(self, elapsed):
-        """飞行跟踪器的统一接口：返回 ((x,y), [vx,vy])。
+        """飞行跟踪器的统一接口：返回位置和同维度速度。
 
         起点之前、终点之后直接返回准确的端点及零速度，方便等待和终点悬停。
         外部若放慢轨迹时钟，还需要同步缩放这里返回的速度前馈。
         """
-        if elapsed <= 0: return self.points[0], [0.,0.]
-        if elapsed >= self.total_time: return self.points[-1], [0.,0.]
+        if elapsed <= 0: return self.points[0], [0.]*len(self.points[0])
+        if elapsed >= self.total_time: return self.points[-1], [0.]*len(self.points[0])
         return tuple(self.derivative(elapsed)), self.derivative(elapsed,1).tolist()
 
 
@@ -791,6 +818,8 @@ def certify_curve(control,scene,depth=0):
     包围盒与障碍重叠时，曲线本身未必碰撞，所以将曲线一分为二继续检查。
     达到递归上限仍无法确认时返回 False，表示拒绝这条轨迹。
     """
+    if len(control[0]) == 3:
+        return scene.certified(np.asarray(control), depth)
     lower=np.min(control,axis=0);upper=np.max(control,axis=0)
     if not scene.within_bounds(lower) or not scene.within_bounds(upper): return False
     if not any(upper[0]>=l and lower[0]<=r and upper[1]>=b and lower[1]<=t

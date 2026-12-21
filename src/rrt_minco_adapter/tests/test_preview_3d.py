@@ -5,6 +5,8 @@ import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]/'rrt_core'))
 from preview_3d import VoxelScene, solve
+from minco_trajectory import basis
+from trajectory_backend import build_trajectory
 
 
 class PreviewTests(unittest.TestCase):
@@ -27,3 +29,32 @@ class PreviewTests(unittest.TestCase):
         self.assertFalse(scene.certified(np.linspace([0,0,.5], [4,4,.5], 6)))
         self.assertFalse(scene.free([0,0,.5], [0,0,1.9]))
         self.assertTrue(scene.free([0,0,1.], [4,4,1.]))
+
+    def test_vertical_limit_and_continuity_after_time_search(self):
+        scene = VoxelScene(dict(scene=dict(bounds=[-1,5,-1,5], resolution=.1),
+                                voxels=[[3,3,.5]]), 2.)
+        tr = build_trajectory([(0,0,.5), (0,0,1.6)], scene, .2, .8,
+                              position_speed_weight=1., pair_search=True)
+        self.assertEqual(tr.sample(0)[1], [0.,0.,0.])
+        self.assertEqual(tr.sample(tr.total_time)[1], [0.,0.,0.])
+        self.assertLessEqual(tr.total_time, tr.time_optimization['before']['duration_s']+1e-9)
+        self.assertGreater(tr.time_optimization['pair_search']['evaluations'], 0)
+        self.assertLessEqual(tr.vertical_bound, .15)
+        self.assertGreater(tr.vertical_bound, .14)
+        for t in np.linspace(0, tr.total_time, 101):
+            self.assertLessEqual(abs(tr.derivative(t, 1)[2]), .15)
+            self.assertLessEqual(np.linalg.norm(tr.derivative(t, 2)), .8)
+        for i in range(1, len(tr.durations)):
+            for d in range(5):
+                left = basis(1., d)@tr.coefficients[i-1]/tr.durations[i-1]**d
+                right = basis(0., d)@tr.coefficients[i]/tr.durations[i]**d
+                np.testing.assert_allclose(left, right, atol=1e-8)
+
+    def test_diagonal_plane_excludes_entire_inflated_voxel(self):
+        scene = VoxelScene(dict(scene=dict(bounds=[-1,5,-1,5], resolution=.1),
+                                voxels=[[.05,.95,.7]]))
+        edge = np.array([[0.,0.,.5], [1.,1.,.9]])
+        normals, limits = scene.corridor(*edge)
+        self.assertTrue(np.all(edge@normals.T <= limits))
+        support = normals@scene.points[0] - abs(normals)@scene.half
+        self.assertTrue(np.any(support > limits))
