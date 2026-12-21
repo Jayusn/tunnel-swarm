@@ -4,7 +4,10 @@ from pathlib import Path
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]/'rrt_core'))
-from online_sim import Simulation, interval_free, DT
+from online_sim import Simulation, Predictor, interval_free, DT, LEAD_TICKS
+from minco_trajectory import piece_norm_bounds, bernstein_norm_bound
+from concurrent.futures import Future
+from unittest.mock import patch
 from preview_3d import VoxelScene
 
 
@@ -26,15 +29,71 @@ class OnlineTests(unittest.TestCase):
         self.addCleanup(sim.pool.shutdown)
         for _ in range(1000):
             sim.advance()
-            if sim.phase == 'WAIT':
+            if sim.phase in ('WAIT', 'REPLAN'):
                 sim.pending.result(timeout=20)
             if sim.tick == 180:
                 self.assertEqual(sim.phase, 'HOLD')
-                np.testing.assert_allclose(sim.trace[100], sim.trace[-1])
+                np.testing.assert_allclose(sim.trace[110], sim.trace[-1])
             if sim.phase == 'GOAL':
                 break
-        self.assertEqual((sim.phase, sim.attempts, sim.switches), ('GOAL', 2, 1))
+        self.assertEqual((sim.phase, sim.attempts, sim.switches), ('GOAL', 3, 1))
         np.testing.assert_allclose(sim.trace[-1], [4.,4.,.5], atol=1e-7)
         velocity = np.diff(sim.trace, axis=0)/DT
         self.assertLessEqual(np.linalg.norm(velocity,axis=1).max(), .2)
         self.assertLessEqual(np.linalg.norm(np.diff(velocity,axis=0)/DT,axis=1).max(), .8)
+
+    def test_prediction_is_time_dependent_and_forgets_lost_track(self):
+        sim = Simulation(self.data, 'clear')
+        self.addCleanup(sim.pool.shutdown)
+        tr = sim.initial
+        # At t=5 the crossing box and vehicle occupy the same point.
+        p = tr.derivative(5.)
+        predictor = Predictor()
+        for i in range(11):
+            predictor.observe(i, (p+[0., (i*DT-6.)*.4, 0.], [.2]*3))
+        np.testing.assert_allclose(predictor.velocity, [0.,.4,0.], atol=1e-10)
+        self.assertFalse(predictor.clear(tr, 0., tr.total_time, sim.half))
+        self.assertTrue(predictor.clear(tr, 0., 1., sim.half))
+        predictor.observe(11, None)
+        predictor.observe(12, (p+[0.,-2.,0.], [.2]*3))
+        np.testing.assert_array_equal(predictor.velocity, np.zeros(3))
+        self.assertTrue(predictor.clear(tr, 0., tr.total_time, sim.half))
+
+    def test_nonzero_handover(self):
+        sim = Simulation(self.data, 'clear')
+        self.addCleanup(sim.pool.shutdown)
+        for _ in range(60):
+            sim.advance()
+        sim.request(True)
+        sim.phase = 'REPLAN'
+        sim.pending.result(timeout=10)
+        old, join = sim.current, sim.join
+        for _ in range(LEAD_TICKS+1):
+            sim.advance()
+        self.assertEqual((sim.switches, sim.brakes), (1, 0))
+        self.assertGreater(np.linalg.norm(old.derivative(join, 1)), .05)
+        self.assertGreater(np.linalg.norm(old.derivative(join, 2)), 1e-5)
+        for d in range(3):
+            np.testing.assert_allclose(sim.current.derivative(0., d), old.derivative(join, d), atol=1e-8)
+        for d in (1,2):
+            np.testing.assert_allclose(sim.current.derivative(sim.current.total_time, d), 0., atol=1e-8)
+        self.assertLessEqual(sim.current.velocity_bound, .2)
+        self.assertLessEqual(sim.current.acceleration_bound, .8)
+
+    def test_late_or_obstructed_handover_rejected(self):
+        for late in (True, False):
+            sim = Simulation(self.data, 'clear')
+            self.addCleanup(sim.pool.shutdown)
+            sim.phase = 'REPLAN'
+            sim.join = 0.
+            sim.pending = Future()
+            if not late:
+                sim.pending.set_result((sim.initial, .1, ''))
+            with patch('online_sim.obstacle', return_value=([2,2,.5], [.5]*3)), patch.object(sim,'request'):
+                sim.advance()
+            self.assertEqual((sim.switches, sim.phase), (0, 'BRAKE'))
+
+    def test_batch_derivative_certificates(self):
+        controls = np.random.default_rng(9).normal(size=(7,5,3))
+        np.testing.assert_allclose(piece_norm_bounds(controls),
+                                   [bernstein_norm_bound(c) for c in controls])

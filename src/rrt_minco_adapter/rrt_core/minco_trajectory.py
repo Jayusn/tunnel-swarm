@@ -45,7 +45,15 @@ def bernstein_norm_bound(control, depth=4):
         raise ValueError('Invalid Bernstein derivative controls')
     if not isinstance(depth, int) or not 0 <= depth <= 10:
         raise ValueError('Invalid subdivision depth')
-    blocks = control[None, :, :]
+    return float(piece_norm_bounds(control[None, :, :], depth)[0])
+
+
+def piece_norm_bounds(blocks, depth=4):
+    """Batch de Casteljau subdivision for independent pieces (N,K,D)."""
+    if not np.isfinite(blocks).all():
+        raise ValueError('Non-finite derivative controls')
+    count = len(blocks)
+    padding = 64*np.finfo(float).eps*np.maximum(1., np.max(np.abs(blocks), axis=(1,2)))
     for _ in range(depth):
         level = blocks
         left, right = [level[:, 0]], [level[:, -1]]
@@ -55,8 +63,7 @@ def bernstein_norm_bound(control, depth=4):
         blocks = np.concatenate((np.stack(left, axis=1),
                                  np.stack(right[::-1], axis=1)), axis=0)
     # 浮点运算余量；最终限速缩放仍另保留原有的 0.1% 余量。
-    padding = 64*np.finfo(float).eps*max(1., float(np.max(np.abs(control))))
-    return float(np.max(np.linalg.norm(blocks, axis=2))) + padding
+    return np.linalg.norm(blocks, axis=2).reshape(-1, count, blocks.shape[1]).max(axis=(0,2))+padding
 
 
 def basis(u, derivative=0):
@@ -70,11 +77,12 @@ def basis(u, derivative=0):
                      for k in range(6)])
 
 
-def coefficient_map(durations):
+def coefficient_map(durations, moving_start=False):
     """建立“途经点位置 -> 最小 jerk 多项式系数”的线性映射 M。
 
     N 段轨迹对应 N+1 个途经点，每段每个方向有 6 个未知系数。
     若 knots.shape=(N+1,D)，则 M @ knots 得到 (6N,D) 的系数。
+    moving_start 时在途经点矩阵末尾追加初速度、初加速度两行（真实时间单位）。
     给定途经点和时长后，下列边界、连续性方程就确定最小 jerk 轨迹。
     """
     durations = np.asarray(durations, dtype=float)
@@ -82,12 +90,13 @@ def coefficient_map(durations):
         raise ValueError('MINCO durations must be positive and finite')
     n = len(durations)
     matrix = np.zeros((6*n, 6*n))
-    rhs = np.zeros((6*n, n+1))
+    rhs = np.zeros((6*n, n+3 if moving_start else n+1))
     row = 0
     # 起点 3 个方程：位置等于第一个途经点，速度=0，加速度=0（PVA 边界）。
     for d in range(3):
         matrix[row, :6] = basis(0., d)/durations[0]**d
         if d == 0: rhs[row, 0] = 1.
+        elif moving_start: rhs[row, n+d] = 1.
         row += 1
     for i in range(n-1):
         # 每个内部接点 6 个方程：前段终点、后段起点都等于该途经点；
@@ -102,7 +111,7 @@ def coefficient_map(durations):
             row += 1
     for d in range(3):
         matrix[row, -6:] = basis(1., d)/durations[-1]**d
-        if d == 0: rhs[row, -1] = 1.
+        if d == 0: rhs[row, n] = 1.
         row += 1
     # 上面最后 3 行是终点 PVA 约束：到达目标后速度、加速度都为零。
     # 方程为 matrix @ 系数 = rhs @ 途经点，所以映射 M = solve(matrix,rhs)。

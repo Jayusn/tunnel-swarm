@@ -1,5 +1,6 @@
 """Deterministic virtual clock and ideal obstacle observations, no flight I/O."""
 import time
+from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 import numpy as np
 from preview_3d import VoxelScene, plan_trajectory
@@ -7,24 +8,25 @@ from preview_3d import VoxelScene, plan_trajectory
 SCENARIOS = ('clear', 'box', 'low', 'blocked', 'remove', 'moving')
 DT = .1
 BRAKE = 3.
+LEAD_TICKS = 14
+HORIZON = 12.
 
 
 def obstacle(case, tick):
-    """Return visible and reserved boxes (centre, dimensions), in map metres."""
+    """Simulated sensor measurement only. The planner has no future samples."""
     if case == 'clear' or tick < 60 or (case == 'remove' and tick >= 200):
-        return None, None
+        return None
     if case in ('blocked', 'remove'):
         box = ([2.15, 2., .75], [.3, 8.4, 1.5])
     elif case == 'moving':
-        # Known crossing motion; reserve the entire swept volume until it leaves.
         if tick >= 360:
-            return None, None
+            return None
         y = 2.45 + 2.*(tick-60)/300.
-        return ([2.15, y, .75], [.5, .5, 1.5]), ([2.15, 3.45, .75], [.5, 2.5, 1.5])
+        return ([2.15, y, .75], [.5, .5, 1.5])
     else:
         height = .6 if case == 'low' else 1.5
         box = ([2.15, 3.45, height/2], [.5, .5, height])
-    return box, box
+    return box
 
 
 def voxelize(box, resolution):
@@ -57,12 +59,73 @@ def interval_free(traj, scene, begin, end):
     return True
 
 
+class Predictor:
+    """Least-squares constant velocity from the last second of observations."""
+    def __init__(self):
+        self.samples = deque(maxlen=11)
+        self.velocity = np.zeros(3)
+        self.box = None
+
+    def observe(self, tick, box):
+        self.box = box
+        if box is None:
+            self.samples.clear()
+            self.velocity[:] = 0.
+            return None
+        center, size = np.asarray(box[0]), np.asarray(box[1])
+        self.samples.append((tick*DT, center))
+        if len(self.samples) >= 2:
+            t, points = zip(*self.samples)
+            delta = np.array(t)-np.mean(t)
+            self.velocity = delta@np.array(points)/(delta@delta)
+            self.velocity[abs(self.velocity) < 1e-6] = 0.
+        offset = self.velocity*HORIZON
+        return ((center+offset/2).tolist(), (size+abs(offset)).tolist())
+
+    def clear(self, traj, begin, end, half):
+        """Check relative Bernstein hulls against the inflated moving box.
+
+        Linear translation is exact at equally spaced Bernstein control indices.
+        Static measurements cover the remaining trajectory, moving ones roll.
+        """
+        if self.box is None:
+            return True
+        center, size = self.box
+        extent = np.asarray(size)/2+half
+        if self.velocity.any():
+            end = min(end, begin+HORIZON)
+        for c, t, dt in zip(traj.control_points, traj.times, traj.durations):
+            lo, hi = max(0., (begin-t)/dt), min(1., (end-t)/dt)
+            if lo >= hi:
+                continue
+            times = t-begin+np.linspace(0., dt, len(c))
+            relative = c-center-times[:, None]*self.velocity
+            if not separated(relative, extent, lo, hi):
+                return False
+        return True
+
+
+def separated(c, extent, lo=0., hi=1., depth=0):
+    if np.any((c.min(axis=0) > extent) | (c.max(axis=0) < -extent)):
+        return True
+    if depth >= 12:
+        return False
+    left, right = [c[0]], [c[-1]]
+    while len(c) > 1:
+        c = (c[:-1]+c[1:])/2
+        left.append(c[0])
+        right.append(c[-1])
+    return ((lo >= .5 or separated(np.array(left), extent, lo*2, min(1., hi*2), depth+1))
+            and (hi <= .5 or separated(np.array(right[::-1]), extent, max(0., lo*2-1), hi*2-1, depth+1)))
+
+
 class Simulation:
     def __init__(self, data, case, seed=7):
         if case not in SCENARIOS:
             raise ValueError('Unknown scenario: '+case)
         self.data, self.case, self.seed = data, case, seed
         self.base = VoxelScene(data)
+        self.half = self.base.half-data['scene']['resolution']/2
         self.initial = plan_trajectory(data, seed=seed)
         self.pool = ThreadPoolExecutor(max_workers=1)
         self.reset()
@@ -71,85 +134,134 @@ class Simulation:
         if getattr(self, 'pending', None) is not None:
             self.pending.cancel()
         self.current = self.initial
-        self.pending = self.visible = self.reserved = self.extra = None
+        self.pending = self.visible = self.reserved = None
+        self.predictor = Predictor()
         self.tick = self.attempts = self.switches = 0
         self.phase, self.elapsed = 'TRACK', 0.
         self.trace = [self.current.derivative(0)]
         self.costs, self.error = [], ''
-        self.revision = 0
+        self.handovers = []
+        self.peak_obstacle_speed = 0.
+        self.brakes = 0
 
-    def request(self):
+    def request(self, moving):
         self.attempts += 1
-        revision = self.revision
+        self.join = self.elapsed+LEAD_TICKS*DT if moving else self.stop
+        point = tuple(self.current.derivative(self.join))
+        velocity = self.current.derivative(self.join, 1)
+        acceleration = self.current.derivative(self.join, 2)
         box = self.reserved
-        point = tuple(self.current.derivative(self.stop))
-        data = self.data
-        if box is not None:
-            data = dict(data, voxels=data['voxels']+self.extra.points.tolist())
+        dynamic = bool(self.predictor.velocity.any())
 
         def compute():
             start = time.monotonic()
             try:
-                result = plan_trajectory(data, seed=self.seed, start=point)
-                return revision, result, time.monotonic()-start, ''
+                data = self.data
+                if box is not None:
+                    pts = voxelize(box, data['scene']['resolution'])
+                    data = dict(data, voxels=data['voxels']+pts.tolist())
+                result = plan_trajectory(data, seed=self.seed, start=point, online=True,
+                                         initial_va=(velocity, acceleration) if moving else None,
+                                         dynamic=dynamic)
+                return result, time.monotonic()-start, ''
             except (ValueError, RuntimeError, np.linalg.LinAlgError) as error:
-                return revision, None, time.monotonic()-start, str(error)
+                return None, time.monotonic()-start, str(error)
         self.pending = self.pool.submit(compute)
+
+    def brake_clear(self, begin):
+        if begin+BRAKE/2 >= self.current.total_time:
+            return False
+        if self.current.acceleration_bound+1.5*self.current.velocity_bound/BRAKE > .8:
+            return False
+        if self.reserved is None:
+            return True
+        extra = VoxelScene(dict(scene=self.data['scene'],
+                                voxels=voxelize(self.reserved, self.data['scene']['resolution'])))
+        return interval_free(self.current, extra, begin, begin+BRAKE/2)
+
+    def brake(self):
+        if self.pending:
+            self.pending.cancel()
+            self.pending = None
+        if not self.brake_clear(self.elapsed):
+            self.phase, self.error = 'CONFLICT', 'No certified stopping prefix'
+            return
+        self.brakes += 1
+        self.phase = 'BRAKE'
+        self.brake_start, self.brake_tick = self.elapsed, self.tick
+        self.stop = self.elapsed+BRAKE/2
+        self.request(False)
+
+    def accept(self, moving):
+        new, cost, self.error = self.pending.result()
+        self.pending = None
+        self.costs.append(cost)
+        if new is None:
+            return False
+        # Validate the latest observation, even when it changed during the solve.
+        errors = [np.linalg.norm(new.derivative(0, d) -
+                  (self.current.derivative(self.elapsed, d) if moving or d == 0 else 0.))
+                  for d in range(3)]
+        if max(errors) > 1e-6 or not self.predictor.clear(new, 0., new.total_time, self.half):
+            self.error = 'Rejected stale or discontinuous replacement'
+            return False
+        self.handovers.append(dict(time_s=self.tick*DT, speed_mps=float(np.linalg.norm(new.derivative(0,1))),
+                                   pva_errors=list(map(float, errors))))
+        self.current, self.elapsed, self.phase = new, 0., 'TRACK'
+        self.switches += 1
+        return True
 
     def advance(self):
         if self.phase in ('GOAL', 'CONFLICT'):
             return
-        self.tick += 1
-        self.visible, box = obstacle(self.case, self.tick)
-        changed = box != self.reserved
-        if changed:
-            self.revision += 1
-            self.reserved = box
-            self.extra = None if box is None else VoxelScene(dict(
-                scene=self.data['scene'], voxels=voxelize(box, self.data['scene']['resolution'])))
-        # The base map is certified by MINCO. Recheck only changed occupancy.
-        if self.phase == 'TRACK' and changed and self.extra is not None:
-            if not interval_free(self.current, self.extra, self.elapsed, self.current.total_time):
-                self.brake_start = self.elapsed
-                self.brake_tick = self.tick
-                self.stop = self.elapsed+BRAKE/2
-                # Smoothstep clock rate 1 -> 0. Peak additional acceleration <= 1.5*v/T.
-                if (self.stop >= self.current.total_time or
-                        self.current.acceleration_bound+1.5*self.current.velocity_bound/BRAKE > .8 or
-                        not interval_free(self.current, self.extra, self.elapsed, self.stop)):
-                    self.phase, self.error = 'CONFLICT', 'No certified stopping prefix'
+        old = self.visible
+        self.visible = obstacle(self.case, self.tick)
+        self.reserved = self.predictor.observe(self.tick, self.visible)
+        self.peak_obstacle_speed = max(self.peak_obstacle_speed, float(np.linalg.norm(self.predictor.velocity)))
+        changed = old != self.visible
+        clear = self.predictor.clear
+        tr = self.current
+        if self.phase == 'TRACK' and (changed or self.predictor.velocity.any()):
+            if not clear(tr, self.elapsed, tr.total_time, self.half):
+                join = self.elapsed+LEAD_TICKS*DT
+                if clear(tr, self.elapsed, join, self.half) and self.brake_clear(join):
+                    self.request(True)
+                    self.phase = 'REPLAN'
+                else:
+                    self.brake()
+        elif self.phase == 'REPLAN':
+            if not clear(tr, self.elapsed, self.join, self.half):
+                self.brake()
+            elif self.elapsed >= self.join-1e-8:
+                if not self.pending.done():
+                    self.error = 'Missed moving handover deadline'
+                    self.brake()
+                elif not self.accept(True):
+                    self.brake()
+        elif self.phase in ('HOLD', 'WAIT', 'BRAKE') and changed:
+            if self.phase == 'BRAKE' and self.reserved is not None:
+                extra = VoxelScene(dict(scene=self.data['scene'],
+                    voxels=voxelize(self.reserved, self.data['scene']['resolution'])))
+                if not interval_free(tr, extra, self.elapsed, self.stop):
+                    self.phase, self.error = 'CONFLICT', 'Stopping path obstructed'
                     return
-                self.phase = 'BRAKE'
-                self.request()
-        elif changed and self.phase in ('BRAKE', 'WAIT', 'HOLD'):
-            if self.extra is not None and not interval_free(self.current, self.extra, self.elapsed, self.stop):
-                self.phase, self.error = 'CONFLICT', 'Stopping path obstructed'
-                return
-            if self.pending:
-                self.pending.cancel()
-            self.request()
-            self.error = ''
-            if self.phase == 'HOLD':
-                self.phase = 'WAIT'
+            if self.phase == 'HOLD' or self.visible is None:
+                if self.pending:
+                    self.pending.cancel()
+                self.request(False)
+                if self.phase == 'HOLD':
+                    self.phase = 'WAIT'
         if self.phase == 'BRAKE':
             u = min(1., (self.tick-self.brake_tick+1)*DT/BRAKE)
             self.elapsed = self.brake_start+BRAKE*(u-u**3+.5*u**4)
             if u >= 1:
-                self.phase = 'WAIT'
+                self.phase = 'WAIT' if self.pending else 'HOLD'
         elif self.phase == 'WAIT' and self.pending.done():
-            revision, new, cost, self.error = self.pending.result()
-            self.pending = None
-            self.costs.append(cost)
-            if new is None:
+            if not self.accept(False):
                 self.phase = 'HOLD'
-            elif (revision != self.revision or np.linalg.norm(new.derivative(0)-self.trace[-1]) > 1e-6
-                  or (self.extra and not interval_free(new, self.extra, 0., new.total_time))):
-                self.phase, self.error = 'HOLD', 'Replacement rejected'
-            else:
-                self.current, self.elapsed, self.phase = new, 0., 'TRACK'
-                self.switches += 1
-        elif self.phase == 'TRACK':
+        elif self.phase in ('TRACK', 'REPLAN'):
             self.elapsed = min(self.elapsed+DT, self.current.total_time)
             if self.elapsed >= self.current.total_time:
                 self.phase = 'GOAL'
+        self.tick += 1
         self.trace.append(self.current.derivative(self.elapsed))

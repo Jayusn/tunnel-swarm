@@ -69,6 +69,8 @@ def view(s):
     status = marker(13, Marker.TEXT_VIEW_FACING, (-1.25,2.,2.15), (0,0,.16), (.08,.12,.2,1.))
     status.text = '%s   |   %s   |   %.1f s   |   Z %.2f m\nReplans %d   |   Switched %d' % (
         s.case.upper(), s.phase, DT*s.tick, pos[2], s.attempts, s.switches)
+    if s.predictor.velocity.any():
+        status.text += '\nObstacle %.3f m/s' % np.linalg.norm(s.predictor.velocity)
     objects.append(status)
     return MarkerArray(markers=objects)
 
@@ -84,12 +86,13 @@ def summary(s):
         ids = s.base.tree.query_ball_point(p, nearest+np.sqrt(3)*r)
         delta = np.abs(s.base.points[ids]-p)-r
         gap = min(gap, np.linalg.norm(np.maximum(delta, 0), axis=1).min())
-        box, _ = obstacle(s.case, tick)
+        box = obstacle(s.case, tick)
         if box:
             gap = min(gap, np.linalg.norm(np.maximum(abs(p-box[0])-np.asarray(box[1])/2, 0)))
     jerk = np.diff(points, n=3, axis=0)/DT**3
     return dict(scenario=s.case, phase=s.phase, sim_seconds=round(s.tick*DT, 2),
                 replans=s.attempts, switches=s.switches, planning_seconds=s.costs,
+                handovers=s.handovers, brakes=s.brakes, peak_obstacle_speed_mps=s.peak_obstacle_speed,
                 length_m=float(np.linalg.norm(steps, axis=1).sum()),
                 z_max_m=float(points[:,2].max()), min_sampled_center_gap_m=float(gap),
                 sampled_jerk_rms=float(np.sqrt(np.mean(np.sum(jerk**2, axis=1)))) if len(jerk) else None,

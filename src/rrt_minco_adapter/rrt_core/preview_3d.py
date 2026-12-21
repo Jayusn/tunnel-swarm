@@ -1,5 +1,6 @@
 """Offline occupied-voxel preview. Unobserved space is not certified free."""
 import math
+from copy import copy
 import numpy as np
 from scipy.spatial import cKDTree
 
@@ -27,6 +28,12 @@ class VoxelScene:
         self.low, self.high = np.array(self.bounds).reshape(3, 2).T
         if not np.isfinite(self.bounds).all() or np.any(self.low >= self.high):
             raise ValueError('Invalid bounds')
+
+    def padded(self, padding):
+        # Occupied centres are immutable. Only the query radius changes.
+        search = copy(self)
+        search.half = self.half+padding
+        return search
 
     def nearby(self, low, high):
         radius = np.linalg.norm((high-low)/2 + self.half)
@@ -96,15 +103,24 @@ class VoxelScene:
         return self.certified(np.array(left), depth+1) and self.certified(np.array(right[::-1]), depth+1)
 
 
-def plan_trajectory(data, z_max=1.2, seed=7, start=(0., 0., .5)):
+def plan_trajectory(data, z_max=1.2, seed=7, start=(0., 0., .5),
+                    online=False, initial_va=None, dynamic=False):
     scene = VoxelScene(data, z_max)
     goal = (4., 4., .5)
     # Leave interpolation room around the polyline. Check the actual curve separately.
-    search = VoxelScene(data, z_max, padding=.035)
-    route, _ = plan(search, start, goal, seed=seed, iterations=6000, optimization_time=.35)
-    return build_trajectory(route, scene, speed=.2, acceleration=.8,
-                            position_length_weight=1., position_speed_weight=1.,
-                            time_optimization=True, pair_search=True)
+    search = scene.padded(.035)
+    # Online goal-line sampling supplements uniform exploration.
+    bias = .55 if dynamic else .5
+    route, _ = plan(search, start, goal, seed=seed, iterations=6000,
+                    line_bias=bias if online else 0., timeout=.55 if online else 8.,
+                    optimization_time=.015 if online else .35)
+    guide = build_trajectory(route, scene, speed=.2, acceleration=.8,
+                             position_length_weight=1., position_speed_weight=1.,
+                             time_optimization=not online, pair_search=not online)
+    if initial_va is not None:
+        from moving_minco import MovingTrajectory
+        return MovingTrajectory(guide, scene, *initial_va)
+    return guide
 
 
 def solve(data, z_max=1.2, seed=7):
