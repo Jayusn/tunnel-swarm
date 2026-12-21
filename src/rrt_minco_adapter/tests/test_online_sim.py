@@ -97,3 +97,21 @@ class OnlineTests(unittest.TestCase):
         controls = np.random.default_rng(9).normal(size=(7,5,3))
         np.testing.assert_allclose(piece_norm_bounds(controls),
                                    [bernstein_norm_bound(c) for c in controls])
+
+    def test_moving_route_compares_certified_curves_and_preserves_global_fallback(self):
+        from types import SimpleNamespace
+        from preview_3d import plan_trajectory
+        curves = [SimpleNamespace(points=[(0,0,.5), (0,4,.5), (4,4,.5)]),
+                  SimpleNamespace(points=[(0,0,.5), (2,2,.7), (4,4,.5)])]
+        with patch('preview_3d.plan', return_value=([], {})) as search, \
+                patch('preview_3d.build_trajectory', side_effect=curves):
+            best = plan_trajectory(self.data, online=True, dynamic=True)
+            self.assertIs(best, curves[1])
+            self.assertEqual(search.call_count, 2)
+            for call in search.call_args_list:
+                self.assertEqual(call.kwargs['sample_bounds'][4:], (.4, 1.2))
+                self.assertEqual(call.args[0].bounds[:4], (-2,6,-2,6))
+        with patch('preview_3d.plan', side_effect=[RuntimeError('blocked')]*4+[([], {})]) as search, \
+                patch('preview_3d.build_trajectory', return_value=curves[0]):
+            self.assertIs(plan_trajectory(self.data, online=True, dynamic=True), curves[0])
+            self.assertNotIn('sample_bounds', search.call_args.kwargs)

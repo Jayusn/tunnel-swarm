@@ -150,7 +150,7 @@ def visibility_reference(scene,start,goal):
 
 
 def plan(scene,start,goal,seed=7,iterations=3000,timeout=8.,step=0.3,radius=0.8,connect=0.6,
-         optimization_time=None, line_bias=0.):
+         optimization_time=None, line_bias=0., sample_bounds=None):
     # Preserve the full search budget for difficult scenes; bound refinement separately.
     if optimization_time is not None and (not math.isfinite(optimization_time) or optimization_time<0):
         raise ValueError('optimization_time must be finite and nonnegative')
@@ -182,7 +182,8 @@ def plan(scene,start,goal,seed=7,iterations=3000,timeout=8.,step=0.3,radius=0.8,
             elif rng.random() < .15:
                 target = bias
             else:
-                target = tuple(rng.uniform(*scene.bounds[k:k+2]) for k in (0, 2, 4))
+                domain = scene.bounds if sample_bounds is None else sample_bounds
+                target = tuple(rng.uniform(*domain[k:k+2]) for k in (0, 2, 4))
         elif best is None:
             bias=goal if side==0 else start
             if rng.random()<0.7: target=(rng.gauss(bias[0],0.8),rng.gauss(bias[1],0.8))

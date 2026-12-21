@@ -127,6 +127,16 @@ class Simulation:
         self.base = VoxelScene(data)
         self.half = self.base.half-data['scene']['resolution']/2
         self.initial = plan_trajectory(data, seed=seed)
+        # Before the clock starts, compare one more original full-map plan
+        # if the first tree already went the long way around the site.
+        direct = np.linalg.norm(self.initial.derivative(self.initial.total_time)-self.initial.derivative(0.))
+        if self.initial.s[-1] > 1.3*direct:
+            try:
+                alternative = plan_trajectory(data, seed=seed+1)
+            except (ValueError, RuntimeError, np.linalg.LinAlgError):
+                alternative = None
+            if alternative is not None and alternative.s[-1] < self.initial.s[-1]:
+                self.initial = alternative
         self.pool = ThreadPoolExecutor(max_workers=1)
         self.reset()
 

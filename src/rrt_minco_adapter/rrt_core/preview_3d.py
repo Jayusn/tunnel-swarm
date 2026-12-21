@@ -109,18 +109,44 @@ def plan_trajectory(data, z_max=1.2, seed=7, start=(0., 0., .5),
     goal = (4., 4., .5)
     # Leave interpolation room around the polyline. Check the actual curve separately.
     search = scene.padded(.035)
-    # Online goal-line sampling supplements uniform exploration.
-    bias = .55 if dynamic else .5
+    def fit(route):
+        guide = build_trajectory(route, scene, speed=.2, acceleration=.8,
+                                 position_length_weight=1., position_speed_weight=1.,
+                                 time_optimization=not online, pair_search=not online)
+        if initial_va is not None:
+            from moving_minco import MovingTrajectory
+            return MovingTrajectory(guide, scene, *initial_va)
+        return guide
+
+    if online and dynamic:
+        # Reuse the original bidirectional RRT* sampler in two local domains.
+        # Restrict random draws only. All edges and curves use full-map checks.
+        best, best_length = None, math.inf
+        direct = math.dist(start, goal)
+        for attempt, margin in enumerate((.6, 1.2, .6, 1.2)):
+            # A detour above 30% triggers another sample, never a rejection.
+            if attempt >= 2 and best_length <= 1.3*direct:
+                break
+            low = np.maximum(scene.low[:2], np.minimum(start[:2], goal[:2])-margin)
+            high = np.minimum(scene.high[:2], np.maximum(start[:2], goal[:2])+margin)
+            domain = (low[0], high[0], low[1], high[1], *scene.bounds[4:])
+            try:
+                route, _ = plan(search, start, goal, seed=seed+attempt//2, iterations=6000,
+                                sample_bounds=domain, timeout=.22, optimization_time=.04)
+                candidate = fit(route)
+            except (RuntimeError, ValueError, np.linalg.LinAlgError):
+                continue
+            length = np.linalg.norm(np.diff(candidate.points, axis=0), axis=1).sum()
+            if length < best_length:
+                best, best_length = candidate, length
+        if best is not None:
+            return best
+
+    # Keep the whole workspace available if a local passage cannot be found.
     route, _ = plan(search, start, goal, seed=seed, iterations=6000,
-                    line_bias=bias if online else 0., timeout=.55 if online else 8.,
-                    optimization_time=.015 if online else .35)
-    guide = build_trajectory(route, scene, speed=.2, acceleration=.8,
-                             position_length_weight=1., position_speed_weight=1.,
-                             time_optimization=not online, pair_search=not online)
-    if initial_va is not None:
-        from moving_minco import MovingTrajectory
-        return MovingTrajectory(guide, scene, *initial_va)
-    return guide
+                    line_bias=.5 if online and not dynamic else 0.,
+                    timeout=.55 if online else 8., optimization_time=.015 if online else .35)
+    return fit(route)
 
 
 def solve(data, z_max=1.2, seed=7):
