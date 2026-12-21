@@ -6,6 +6,18 @@ from moving_minco import MovingTrajectory, splice
 from trajectory_backend import build_trajectory
 
 
+def curve_cost(candidate):
+    """Compare full curves, including changes in heading at the rejoin."""
+    steps = np.diff(candidate.points, axis=0)
+    lengths = np.linalg.norm(steps, axis=1)
+    backtrack = (abs(steps).sum(axis=0)-abs(steps.sum(axis=0))).sum()/2
+    moving = lengths > 1e-8  # adjacent pieces repeat their shared endpoint
+    tangents = steps[moving]/lengths[moving, None]
+    turning = np.linalg.norm(np.diff(tangents, axis=0), axis=1).sum()
+    # Equivalent distances: 2 cm per second and 25 cm per unit tangent change.
+    return lengths.sum()+backtrack+.02*candidate.total_time+.25*turning, turning
+
+
 def repair(tr, join, scene, prediction, half, seed):
     # Prediction epoch is the handover instant. Check the shifted suffix too.
     def clear(candidate):
@@ -23,13 +35,17 @@ def repair(tr, join, scene, prediction, half, seed):
     hits = times[margin <= .05]
     if not len(hits):
         return None
-    indices = np.flatnonzero(tr.times[:-1] > hits[-1]+1.)
+    indices = np.flatnonzero(np.asarray(tr.times) > hits[-1]+1.)
     if not len(indices):
         return None
     dynamic = prediction.velocity.any()
     encounter = times[margin.argmin()]-join
     best, best_cost = None, (True, np.inf)
-    for attempt in range(3):
+    for attempt in range(5):
+        # Spend extra samples only if the first searches failed or still
+        # turn through roughly a full semicircle plus a quarter turn.
+        if attempt >= 3 and best is not None and best.rejoin['turning'] < 1.5*np.pi:
+            break
         # Try the nearest downstream knot before widening the repair window.
         i = indices[min(attempt, len(indices)-1)]
         end = tr.times[i]
@@ -39,11 +55,13 @@ def repair(tr, join, scene, prediction, half, seed):
         high = np.minimum(scene.high[:2], np.maximum(start[:2], goal[:2])+.65)
         z_min = center[2]+size[2]/2+half[2]+.035
         floor = max(scene.low[2], z_min) if attempt == 0 and z_min < scene.high[2] else scene.low[2]
+        if attempt == 3:
+            floor = (scene.low[2]+scene.high[2])/2
         domain = (low[0], high[0], low[1], high[1], floor, scene.high[2])
 
         # Search a crossing route first for a moving box. Its actual passage
         # time must clear the prediction. Also search spatial detours.
-        crossing = dynamic and attempt == 0
+        crossing = dynamic and attempt in (0, 3)
         box = (np.asarray(center)+prediction.velocity*(encounter+2.*attempt), size)
         local = scene if crossing else scene.with_box(box)
         try:
@@ -58,32 +76,36 @@ def repair(tr, join, scene, prediction, half, seed):
         except (ValueError, RuntimeError, np.linalg.LinAlgError):
             continue
 
-        # Timing changes apply only to knots optimized from this RRT route.
-        u = np.clip(np.r_[0., np.cumsum(guide.durations)]/max(.1, hits[0]-join), 0., 1.)
-        for delay in ((0., 1., 2., 4., 6., 7., 8.) if crossing else (0.,)):
-            timed = SimpleNamespace(optimized_knots=guide.optimized_knots,
-                                    durations=guide.durations+delay*np.diff(u*u*(3-2*u)))
-            try:
-                patch = MovingTrajectory(timed, scene, *head, end_va=tail)
-                candidate = splice(patch, tr, i)
-            except (ValueError, np.linalg.LinAlgError):
-                continue
-            if not clear(candidate):
-                continue
-            # Compare full remaining curves, including the unchanged suffix.
-            steps = np.diff(candidate.points, axis=0)
-            length = np.linalg.norm(steps, axis=1).sum()
-            backtrack = (abs(steps).sum(axis=0)-abs(steps.sum(axis=0))).sum()/2
-            # Give one second of remaining time the weight of 2 cm.
-            cost = length+backtrack+.02*candidate.total_time
-            roomy = not dynamic or prediction.clear(candidate, 0., candidate.total_time,
-                                                     half+.035, rolling=False)
-            cost = (not roomy, cost)
-            if cost < best_cost:
-                candidate.rejoin.update(method='rrt_minco', rrt_seed=stats['seed'],
-                                        rrt_nodes=stats['nodes'], delay_s=delay,
-                                        rrt_route=np.asarray(route).tolist())
-                best, best_cost = candidate, cost
-            if roomy:
-                break
+        # Refit a sparser set of MINCO knots to reduce oscillations from
+        # short spans near nonzero boundary velocities. Keep the dense fit too.
+        knots = guide.optimized_knots
+        chord = np.r_[0., np.cumsum(np.linalg.norm(np.diff(knots, axis=0), axis=1))]
+        count = max(3, int(np.ceil(chord[-1]/.8)))
+        grid = np.linspace(0., chord[-1], count+1)
+        sparse = np.column_stack([np.interp(grid, chord, axis) for axis in knots.T])
+        for points, durations, heads in ((sparse, np.diff(grid)/.18, (1.,)),
+                                         (knots, guide.durations, None)):
+            u = np.clip(np.r_[0., np.cumsum(durations)]/max(.1, hits[0]-join), 0., 1.)
+            for delay in ((0., 1., 2., 4., 6., 7., 8.) if crossing else (0.,)):
+                timed = SimpleNamespace(optimized_knots=points,
+                                        durations=durations+delay*np.diff(u*u*(3-2*u)))
+                try:
+                    patch = MovingTrajectory(timed, scene, *head, end_va=tail, heads=heads)
+                    candidate = splice(patch, tr, i)
+                except (ValueError, np.linalg.LinAlgError):
+                    continue
+                if not clear(candidate):
+                    continue
+                cost, turning = curve_cost(candidate)
+                roomy = not dynamic or prediction.clear(candidate, 0., candidate.total_time,
+                                                         half+.035, rolling=False)
+                cost = (not roomy, cost)
+                if cost < best_cost:
+                    candidate.rejoin.update(method='rrt_minco', rrt_seed=stats['seed'],
+                                            turning=float(turning), keeps_suffix=i < len(tr.durations),
+                                            rrt_nodes=stats['nodes'], delay_s=delay,
+                                            rrt_route=np.asarray(route).tolist())
+                    best, best_cost = candidate, cost
+                if roomy:
+                    break
     return best

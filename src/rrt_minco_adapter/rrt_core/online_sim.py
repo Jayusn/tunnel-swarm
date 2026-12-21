@@ -11,6 +11,7 @@ DT = .1
 BRAKE = 3.
 LEAD_TICKS = 14
 HORIZON = 12.
+REPLAN_WINDOW = 9.
 
 
 def obstacle(case, tick):
@@ -255,10 +256,8 @@ class Simulation:
         changed = old != self.visible
         clear = self.predictor.clear
         tr = self.current
-        if self.phase == 'TRACK' and (changed or len(self.predictor.samples) == 2 or self.predictor.velocity.any()):
-            # One frame cannot distinguish a distant static obstruction from
-            # a crossing one. Check the near horizon immediately, then use CV.
-            end = self.elapsed+HORIZON if len(self.predictor.samples) == 1 else tr.total_time
+        if self.phase == 'TRACK' and self.visible is not None:
+            end = self.elapsed+REPLAN_WINDOW
             if not clear(tr, self.elapsed, end, self.half):
                 join = self.elapsed+LEAD_TICKS*DT
                 if clear(tr, self.elapsed, join, self.half) and self.brake_clear(join):

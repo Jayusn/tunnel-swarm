@@ -31,7 +31,7 @@ def run(sim, case):
                 length_m=round(np.linalg.norm(np.diff(sim.trace, axis=0), axis=1).sum(), 4),
                 sampled_box_margin_m=round(gap, 5) if np.isfinite(gap) else '',
                 switches=sim.switches, brakes=sim.brakes,
-                local=sum('rejoin_s' in h for h in sim.handovers),
+                local=sum(h.get('keeps_suffix', False) for h in sim.handovers),
                 retimed=sum(h.get('delay_s', 0.) > 0. for h in sim.handovers),
                 max_pva_error=max((max(h['pva_errors']+h.get('rejoin_errors', []))
                                    for h in sim.handovers), default=0.),

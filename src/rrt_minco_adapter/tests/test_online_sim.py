@@ -166,3 +166,30 @@ class OnlineTests(unittest.TestCase):
         rng = np.random.default_rng(73)
         for a, b in rng.uniform([0.,0.,.4], [2.,2.,1.2], (200,2,3)):
             self.assertEqual(overlay.free(a,b), tiled.free(a,b))
+
+    def test_static_obstacle_rechecked_when_entering_replan_window(self):
+        from online_sim import REPLAN_WINDOW
+        sim = Simulation(self.data, 'clear')
+        self.addCleanup(sim.pool.shutdown)
+        tr = sim.initial
+        box = (tr.derivative(20.).tolist(), [.2]*3)
+        with patch('online_sim.obstacle', return_value=box), patch.object(sim, 'request') as request:
+            for _ in range(200):
+                begin = sim.elapsed
+                sim.advance()
+                if request.called:
+                    break
+            request.assert_called_once_with(True)
+            self.assertGreater(begin, 0.)
+            self.assertTrue(sim.predictor.clear(tr, begin-DT, begin-DT+REPLAN_WINDOW, sim.half))
+            self.assertFalse(sim.predictor.clear(tr, begin, begin+REPLAN_WINDOW, sim.half))
+
+    def test_turning_cost_ignores_repeated_endpoints(self):
+        from types import SimpleNamespace
+        from local_repair import curve_cost
+        def score(points):
+            return curve_cost(SimpleNamespace(points=np.array(points, float), total_time=3.))
+        straight = score([[0,0], [1,0], [1,0], [2,0]])
+        bent = score([[0,0], [1,0], [1,0], [1,1]])
+        self.assertEqual(straight[1], 0.)
+        self.assertGreater(bent[0], straight[0])
