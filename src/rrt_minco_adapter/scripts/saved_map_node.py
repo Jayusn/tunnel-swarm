@@ -37,6 +37,9 @@ class SavedMap:
         if self.data['version'] != 1:
             raise ValueError('Unsupported saved map version')
         self.scene = self.data['scene']
+        if rospy.get_param('~include_voxels', False):
+            # Send the exact snapshot used for registration and RViz after alignment.
+            self.scene['voxels'] = self.data['voxels']
         self.local_frame = self.scene['frame_id']
         self.frame = 'UAV0/saved_map'
         self.scene['frame_id'] = self.frame

@@ -3,7 +3,8 @@
 set -e
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 if [[ "${1:-}" == "--help" ]]; then
-  echo '用法：bash ~/match_ws/shfiles/start_rrt_flight_all.sh [rrt|super|diff] [保存地图JSON路径]'
+  echo '用法：bash ~/match_ws/shfiles/start_rrt_flight_all.sh [rrt|rrt3d|super|diff] [保存地图JSON路径]'
+  echo 'rrt3d 必须指定已保存的三维地图，仅静态规划。'
   echo '启动基础链路、所选规划任务、AutoTrans MPC和RViz；提供地图路径时加载旧地图，否则新建FUEL地图。'
   echo '先在地面退出上一轮任务/建图/控制器；已有雷达、定位和MAVROS保留。'
   echo '扫描后另开终端冻结地图；CH8低位遥控解锁并切入OFFBOARD，升至0.5m后CH8拨高执行任务。'
@@ -18,7 +19,11 @@ if [[ -n "$map_file" ]]; then
 fi
 map_frame="UAV0/camera_init"
 [[ -z "$map_file" ]] || map_frame="UAV0/saved_map"
-case "$planner" in rrt|super|diff) ;; *) echo '用法：start_rrt_flight_all.sh [rrt|super|diff] [保存地图JSON路径]' >&2; exit 2 ;; esac
+if [[ "$planner" == rrt3d && -z "$map_file" ]]; then
+  echo 'rrt3d 需要指定已保存的三维地图 JSON' >&2
+  exit 2
+fi
+case "$planner" in rrt|rrt3d|super|diff) ;; *) echo '用法：start_rrt_flight_all.sh [rrt|rrt3d|super|diff] [保存地图JSON路径]' >&2; exit 2 ;; esac
 if [[ "$planner" == diff && ! -x "$HOME/diff_official_bundle/adapter_ws/devel/lib/diff_planner/diff_static_planner" ]]; then
   echo '请先编译官方 Diff：bash ~/match_ws/src/rrt_minco_adapter/official_diff/build.sh' >&2
   exit 2
@@ -88,7 +93,12 @@ wait_topic /UAV0/mavros/esc_status
 wait_topic /UAV0/mavros/rc/in
 start roslaunch rrt_minco_adapter autotrans_controller.launch
 start rosrun rrt_minco_adapter start_flight.sh planner:="$planner" map_file:="$map_file"
-start roslaunch rrt_minco_adapter grid_map_view.launch start_mapper:=false frame_id:="$map_frame"
+if [[ "$planner" == rrt3d ]]; then
+  start rosrun rviz rviz __name:=rrt_grid_rviz -d "$(rospack find rrt_minco_adapter)/config/grid_map.rviz" -f "$map_frame" /UAV0/rrt/dry_run_path:=/UAV0/rrt/path
+  echo '三维静态模式，仅避让地图记录的体素。请核对实时配准、净空与实际起飞高度。'
+else
+  start roslaunch rrt_minco_adapter grid_map_view.launch start_mapper:=false frame_id:="$map_frame"
+fi
 cat <<'HELP'
 链路已启动，请保持终端运行并检查各节点输出。
 未指定地图：本轮重新扫描；指定地图：回原起点附近、原朝向，保持未解锁。

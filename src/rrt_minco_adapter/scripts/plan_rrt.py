@@ -28,6 +28,23 @@ def solve(data,start=None,goal=None,speed=.6,acceleration=.8,clearance=.2,reserv
     return traj,result
 
 
+def solve_3d(scene, start, goal):
+    """Fit a rest-to-rest XYZ trajectory in the aligned saved-map frame."""
+    from preview_3d import plan_trajectory
+    began = time.monotonic()
+    trajectory = plan_trajectory(dict(scene=scene, voxels=scene['voxels']),
+                                 start=tuple(start), goal=tuple(goal))
+    # MINCO stores increasing powers of normalized piece time. The ROS
+    # polynomial topic uses decreasing powers of local time in seconds.
+    dt = trajectory.durations
+    physical = trajectory.coefficients / (dt[:, None, None]**np.arange(6)[None, :, None])
+    result = dict(dimensions=3, order=5, duration=dt.tolist(), start=list(start),
+                  goal=list(goal), total_wall_s=time.monotonic()-began)
+    for axis, coefficients in zip('xyz', physical.transpose(2, 0, 1)):
+        result['coef_'+axis] = coefficients[:, ::-1].ravel().tolist()
+    return trajectory, result
+
+
 def main():
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument('--scene',type=Path,default=ROOT/'config/example_scene.json')

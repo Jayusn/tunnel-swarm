@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Real RRT/node chain with simulated command-following odometry and MAVROS services."""
 import argparse
+from copy import deepcopy
 import json
 import os
 from pathlib import Path
@@ -17,8 +18,12 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--mpc-ch10", action="store_true", help="真实MPC接收RRT参考并验证CH10中断，模拟传感器")
     parser.add_argument("--mpc-land", action="store_true", help="验证到点MPC降落及落地后停发")
-    parser.add_argument('--planner', choices=['rrt', 'super'], default='rrt')
+    parser.add_argument('--planner', choices=['rrt', 'rrt3d', 'super'], default='rrt')
     args = parser.parse_args()
+    xyz = args.planner == 'rrt3d'
+    if xyz:
+        map_file = Path.home()/'rrt_maps/site.json'
+        scans = json.loads(map_file.read_text())['localization_points'][::10]
     use_mpc = args.mpc_ch10 or args.mpc_land
     with socket.socket() as sock:
         sock.bind(('127.0.0.1', 0))
@@ -81,8 +86,8 @@ def main():
         def command(msg):
             commands.append(msg)
             if state.mode == 'OFFBOARD':
-                odom.pose.pose.position = msg.position
-                odom.twist.twist.linear = msg.velocity
+                odom.pose.pose.position = deepcopy(msg.position)
+                odom.twist.twist.linear = deepcopy(msg.velocity)
 
         def request_mode(req):
             assert req.custom_mode == 'AUTO.LAND'
@@ -100,7 +105,7 @@ def main():
                 return TriggerResponse(success=True, message='test MPC landing')
             landing_service = rospy.Service('/mpc_controller_node/request_land', Trigger, fake_mpc_land)
         subscribers = [
-            rospy.Subscriber('/UAV0/rrt/test_pos_cmd', PositionCommand, command),
+            rospy.Subscriber('/UAV0/planning/pos_cmd' if xyz else '/UAV0/rrt/test_pos_cmd', PositionCommand, command),
             rospy.Subscriber('/UAV0/rrt/mission_goal', PoseStamped, lambda m: goals.append((time.monotonic(), m))),
             rospy.Subscriber('/UAV0/rrt/polynomial', String, lambda m: trajectories.append(json.loads(m.data))),
             rospy.Subscriber('/UAV0/rrt/mission_status', String, lambda m: phases.append(json.loads(m.data)['phase'])),
@@ -113,7 +118,7 @@ def main():
             if args.mpc_land and True in rc_lands and state.mode == 'OFFBOARD':
                 odom.pose.pose.position.z = max(.04, odom.pose.pose.position.z - .004)
             odom.header.stamp = rospy.Time.now()
-            if time.monotonic() - last_state_time[0] >= 1.:
+            if time.monotonic() - last_state_time[0] >= .2:
                 state_pub.publish(state)
                 ext_pub.publish(extended)
                 last_state_time[0] = time.monotonic()
@@ -129,19 +134,22 @@ def main():
         timer = rospy.Timer(rospy.Duration(.02), heartbeat)
         if use_mpc:
             spawn(['roslaunch', 'rrt_minco_adapter', 'autotrans_controller.launch'], 'mpc.log')
+        if use_mpc and not xyz:
             # MPC现有参考接口重映射到测试专用话题，无实际飞控。
             mpc_cmd_pub = rospy.Publisher('/UAV0/planning/pos_cmd', PositionCommand, queue_size=1)
             subscribers.append(rospy.Subscriber('/UAV0/rrt/test_pos_cmd', PositionCommand,
                                                 lambda m: mpc_cmd_pub.publish(m)))
         spawn(['rosrun', 'rrt_minco_adapter', 'start_flight.sh',
-               'command_topic:=/UAV0/rrt/test_pos_cmd', 'planner:='+args.planner], 'mission.log')
+               'map_file:='+str(map_file) if xyz else 'command_topic:=/UAV0/rrt/test_pos_cmd',
+               'planner:='+args.planner], 'mission.log')
         rospy.wait_for_service('/UAV0/rrt/freeze_map', timeout=15)
         wait_for(lambda: cloud_pub.get_num_connections() > 0 and 'WAIT_START' in phases)
         for _ in range(12):
             cloud_pub.publish(point_cloud2.create_cloud_xyz32(
-                Header(stamp=rospy.Time.now(), frame_id='UAV0/camera_init'), [(2., 1., .5)]))
+                Header(stamp=rospy.Time.now(), frame_id='UAV0/camera_init'), scans if xyz else [(2., 1., .5)]))
             time.sleep(.15)
-        assert rospy.ServiceProxy('/UAV0/rrt/freeze_map', Trigger)().success
+        freeze = rospy.ServiceProxy('/UAV0/rrt/freeze_map', Trigger)()
+        assert freeze.success, freeze.message
         time.sleep(2.2)
         assert not goals and not mode_requests, 'Must wait for manual arming/OFFBOARD'
         state.armed, state.mode = True, 'OFFBOARD'
@@ -154,12 +162,19 @@ def main():
         wait_for(lambda: goals, timeout=8)
         assert len(goals) == 1 and goals[0][0] - ready_at < 2.
         goal = goals[0][1].pose.position
-        assert (goal.x, goal.y, goal.z) == (3., 3., .5)
+        assert (goal.x, goal.y, goal.z) == (4., 4., .5)
         wait_for(lambda: trajectories, timeout=15)
         result = trajectories[-1]
         assert result['order'] == (7 if args.planner=='super' else 5), result
-        assert result['start'] == [.01, .01]
-        assert result['goal'] == [3., 3.]
+        if xyz:
+            import numpy as np
+            np.testing.assert_allclose(result['start'], [.01, .01, .5], atol=.01)
+            assert result['goal'] == [4., 4., .5]
+            assert result['frame_id'] == 'UAV0/saved_map'
+            assert np.any(np.asarray(result['coef_z']).reshape(-1, 6)[:, :-1])
+        else:
+            assert result['start'] == [.01, .01]
+            assert result['goal'] == [4., 4.]
         print('Trajectory ready; testing full %.2fs flight without goal dwell' % sum(result['duration']), flush=True)
         if args.mpc_ch10:
             wait_for(lambda: any('收到 PositionCommand' in m for m in mpc_logs), timeout=15)
@@ -179,6 +194,16 @@ def main():
             print('PASS: actual MPC consumes RRT PositionCommand, publishes attitude, CH10 latches landing and cancels RRT output; no automatic resume')
             return
         wait_for(lambda: mode_requests, timeout=sum(result['duration']) + 15)
+        if xyz:
+            assert all(m.header.frame_id == 'UAV0/camera_init' for m in commands)
+            z = np.array([m.position.z for m in commands])
+            assert np.ptp(z) > .001 and z.min() >= .39 and z.max() <= 1.21
+            assert abs(z[-1]-.5) < .01
+            for field in ('velocity', 'acceleration', 'jerk'):
+                assert any(abs(getattr(m, field).z) > 1e-5 for m in commands)
+            assert max(abs(m.velocity.z) for m in commands) <= .150001
+            print('XYZ commands:', len(commands), 'z range:', min(m.position.z for m in commands),
+                  max(m.position.z for m in commands))
         assert len(mode_requests) == 1
         elapsed = rospy.Time.now().to_sec() - int(result['execution_start_ns']) / 1e9
         assert elapsed >= sum(result['duration'])

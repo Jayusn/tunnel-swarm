@@ -22,6 +22,24 @@ class PreviewTests(unittest.TestCase):
         np.testing.assert_allclose(points[[0, -1]], [[0,0,.5], [4,4,.5]], atol=1e-7)
         self.assertGreater(duration, np.sqrt(32)/.2)
 
+    def test_mission_polynomial_uses_physical_xyz_time(self):
+        sys.path.insert(0, str(Path(__file__).resolve().parents[1]/'scripts'))
+        from plan_rrt import solve_3d
+        scene = dict(bounds=[-1, 5, -1, 5], resolution=.1,
+                     voxels=[[2., y, .45] for y in np.arange(-1, 5.1, .1)])
+        start, goal = [.02, -.01, .48], [3.9, 4., .5]
+        tr, result = solve_3d(scene, start, goal)
+        coeff = np.array([result['coef_'+axis] for axis in 'xyz']).reshape(3, -1, 6)
+        np.testing.assert_allclose(tr.sample(0.)[0], start, atol=1e-7)
+        np.testing.assert_allclose(tr.sample(tr.total_time)[0], goal, atol=1e-7)
+        self.assertGreater(np.max(np.asarray(tr.points)[:, 2]), .725)
+        self.assertLessEqual(tr.vertical_bound, .15+1e-9)
+        for i, duration in enumerate(result['duration']):
+            t = .63*duration
+            for order in range(4):
+                values = [np.polyval(np.polyder(axis[i], order), t) for axis in coeff]
+                np.testing.assert_allclose(values, tr.derivative(tr.times[i]+t, order), atol=1e-7)
+
     def test_interior_collision_and_ceiling(self):
         scene = VoxelScene(dict(scene=dict(bounds=[-1,5,-1,5], resolution=.1),
                                 voxels=[[2,2,.5]]), 2.)

@@ -23,12 +23,15 @@ from plan_rrt import solve
 class RrtMincoNode:
     def __init__(self):
         self.planner = rospy.get_param('~planner', 'rrt')
-        if self.planner not in ('rrt', 'super', 'diff'):
-            raise ValueError('planner must be rrt, super or diff')
+        if self.planner not in ('rrt', 'rrt3d', 'super', 'diff'):
+            raise ValueError('planner must be rrt, rrt3d, super or diff')
         scene_file = rospy.get_param('~scene_file', '')
         self.scene = json.loads(Path(scene_file).expanduser().read_text()) if scene_file else None
         self.frame = rospy.get_param('~frame_id', 'UAV0/camera_init')
-        self.fixed_height = rospy.get_param('~fixed_height', None)
+        self.xyz = self.planner == 'rrt3d'
+        if self.xyz and self.frame != 'UAV0/saved_map':
+            raise ValueError('rrt3d requires a registered saved map')
+        self.fixed_height = None if self.xyz else rospy.get_param('~fixed_height', None)
         if self.fixed_height is not None:
             self.fixed_height = float(self.fixed_height)
             if not math.isfinite(self.fixed_height):
@@ -51,7 +54,7 @@ class RrtMincoNode:
         self.odom = None
         self.busy = False
         self.active = None
-        self.rc_landing = False
+        self.stopped = False
         self.trajectory_id = 0
         self.polynomial_pub = rospy.Publisher('~polynomial', String, queue_size=1)
         self.path_pub = rospy.Publisher('~path', RosPath, queue_size=1, latch=True)
@@ -61,17 +64,28 @@ class RrtMincoNode:
         self.scene_sub = rospy.Subscriber('~scene', String, self.on_scene, queue_size=1)
         self.rc_land_sub = rospy.Subscriber(
             "/UAV0/mission/rc_land_active", Bool, self.on_rc_land, queue_size=1)
+        if self.xyz:
+            self.status_sub = rospy.Subscriber('/UAV0/rrt/mission_status', String, self.on_status)
         self.timer = rospy.Timer(rospy.Duration(.02), self.on_timer)
-        rospy.loginfo('%s ready: static scene, fixed height, frame=%s', self.planner, self.frame)
+        rospy.loginfo('%s ready: static scene, frame=%s', self.planner, self.frame)
+
+    def on_status(self, msg):
+        # A mission can be cancelled while the static solver is still running.
+        if json.loads(msg.data)['phase'] in ('CANCELLED', 'FAILED', 'DONE'):
+            with self.lock:
+                self.stopped = True
+                self.active = None
 
     def on_rc_land(self, msg):
         if msg.data:
             with self.lock:
-                self.rc_landing = True
+                self.stopped = True
                 self.active = None
             rospy.logwarn('AutoTrans CH10 landing: RRT command output stopped until restart')
 
     def validate_scene(self, scene):
+        if self.xyz and (not scene.get('voxels') or scene.get('frame_id') != self.frame):
+            raise ValueError('rrt3d requires aligned saved-map voxels')
         bounds = np.asarray(scene['bounds'], dtype=float)
         boxes = np.asarray(scene['boxes'], dtype=float).reshape(-1, 4)
         if (bounds.shape != (4,) or not np.isfinite(bounds).all()
@@ -107,8 +121,8 @@ class RrtMincoNode:
         request = str((msg.header.stamp if msg.header.stamp != rospy.Time()
                        else rospy.Time.now()).to_nsec())
         with self.lock:
-            if self.rc_landing:
-                self.fail(request, "CH10 landing active; restart after landing")
+            if self.stopped:
+                self.fail(request, "Mission stopped; restart after landing")
                 return
             odom = self.odom
             scene = self.scene
@@ -149,7 +163,10 @@ class RrtMincoNode:
             scene = dict(scene)
             if self.boundary_clearance is not None:
                 scene['boundary_clearance'] = self.boundary_clearance
-            if self.planner == 'super':
+            if self.xyz:
+                from plan_rrt import solve_3d
+                trajectory, result = solve_3d(scene, [p.x, p.y, p.z], [g.x, g.y, g.z])
+            elif self.planner == 'super':
                 from plan_super import solve as super_solve
                 trajectory, result = super_solve(scene, [p.x, p.y], [g.x, g.y], height=g.z, **self.options)
             elif self.planner == 'diff':
@@ -162,24 +179,24 @@ class RrtMincoNode:
             path.header.frame_id = self.frame
             for t in np.linspace(0., trajectory.total_time,
                                  max(2, int(math.ceil(trajectory.total_time / .1)) + 1)):
-                xy, _ = trajectory.sample(float(t))
+                position, _ = trajectory.sample(float(t))
                 pose = PoseStamped()
                 pose.header.frame_id = self.frame
-                pose.pose.position.x, pose.pose.position.y = map(float, xy)
-                pose.pose.position.z = g.z
+                pose.pose.position.x, pose.pose.position.y = map(float, position[:2])
+                pose.pose.position.z = float(position[2]) if self.xyz else g.z
                 pose.pose.orientation.z = math.sin(yaw / 2)
                 pose.pose.orientation.w = math.cos(yaw / 2)
                 path.poses.append(pose)
             with self.lock:
-                if self.rc_landing:
+                if self.stopped:
                     return
                 start_time = rospy.Time.now()
                 self.trajectory_id += 1
                 result.update(frame_id=self.frame, dimensions=3, start_ns=request,
                               execution_start_ns=str(start_time.to_nsec()),
-                              trajectory_id=self.trajectory_id, yaw=float(yaw),
-                              coef_z=[c for _ in trajectory.durations
-                                      for c in ([0.] * result['order'] + [float(g.z)])])
+                              trajectory_id=self.trajectory_id, yaw=float(yaw))
+                if not self.xyz:
+                    result['coef_z'] = ([0.] * result['order'] + [float(g.z)]) * len(trajectory.durations)
                 path.header.stamp = start_time
                 for pose in path.poses:
                     pose.header.stamp = start_time
@@ -206,14 +223,16 @@ class RrtMincoNode:
             acceleration = trajectory.derivative(t, 2)
             jerk = trajectory.derivative(t, 3)
             if elapsed >= trajectory.total_time:
-                velocity = acceleration = jerk = np.zeros(2)
+                velocity = acceleration = jerk = np.zeros(len(position))
             msg = PositionCommand()
             msg.header.stamp, msg.header.frame_id = now, self.frame
-            msg.position.x, msg.position.y = map(float, position)
-            msg.position.z = height
-            msg.velocity.x, msg.velocity.y = map(float, velocity)
-            msg.acceleration.x, msg.acceleration.y = map(float, acceleration)
-            msg.jerk.x, msg.jerk.y = map(float, jerk)
+            for field, values in ((msg.position, position), (msg.velocity, velocity),
+                                  (msg.acceleration, acceleration), (msg.jerk, jerk)):
+                field.x, field.y = map(float, values[:2])
+                if self.xyz:
+                    field.z = float(values[2])
+            if not self.xyz:
+                msg.position.z = height
             msg.yaw, msg.yaw_dot = yaw, 0.
             msg.trajectory_id = trajectory_id
             msg.trajectory_flag = PositionCommand.TRAJECTORY_STATUS_READY

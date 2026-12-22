@@ -46,7 +46,7 @@
     <param name="boundary_clearance" value="$(arg boundary_clearance)"/>
     <param name="scene_file" value="" type="str"/>
     <param name="frame_id" value="$(arg frame_id)"/>
-    <param name="fixed_height" value="$(arg fixed_height)"/>
+    <param unless="$(eval arg('planner') == 'rrt3d')" name="fixed_height" value="$(arg fixed_height)"/>
     <param name="speed" value="$(arg speed)"/>
     <param name="acceleration" value="$(arg acceleration)"/>
     <param name="clearance" value="$(arg clearance)"/>

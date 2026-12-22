@@ -1,4 +1,4 @@
-"""Offline occupied-voxel preview. Unobserved space is not certified free."""
+"""Static occupied-voxel planning. Unobserved space is not certified free."""
 import math
 from copy import copy
 import numpy as np
@@ -136,10 +136,9 @@ class VoxelScene:
 
 
 def plan_trajectory(data, z_max=1.2, seed=7, start=(0., 0., .5),
-                    online=False, initial_va=None, dynamic=False, scene=None):
+                    online=False, initial_va=None, dynamic=False, scene=None, goal=(4., 4., .5)):
     if scene is None:
         scene = VoxelScene(data, z_max)
-    goal = (4., 4., .5)
     # Leave interpolation room around the polyline. Check the actual curve separately.
     search = scene.padded(.035)
     def fit(route, stats):

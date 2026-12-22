@@ -493,3 +493,47 @@ handovers 记录切换仿真时刻、速度和位置/速度/加速度误差，br
 GOAL、HOLD、CONFLICT 的最近一次结果分别写入 ~/.ros/rrt_online_sim/ 下的场景名_状态.json 和 .csv。
 距离为采样参考点到记录障碍表面的距离，jerk 为离散三阶差分估计。
 未模拟传感器遮挡、定位误差、控制器或动力学，未知区域未认证。仿真不发送飞行指令。
+
+## 三维静态地图任务（rrt3d）
+
+原有 `rrt` 入口仍为定高任务。`rrt3d` 使用保存地图配准后的 XYZ 里程计和同一文件内的占据体素。
+仅在已记录的障碍上检查连续曲线，不识别新障碍，未扫描空间和人工清除区不能据此认定畅通。
+高度为保存地图坐标，不能直接当作离地高度。规划参考点按水平机体几何中心建模，
+水平净空约 0.362 m，垂直净空 0.225 m，另计半个体素。现场应核实定位参考点与机体尺寸。
+
+先在独立终端运行下列隔离测试。使用本机 site.json 和真实 MPC 节点，
+模拟传感器、遥控器和飞控状态，里程计直接跟随指令，不验证动力学或真实定位。
+
+```bash
+source ~/match_ws/devel/setup.bash
+cd ~/match_ws/src/rrt_minco_adapter
+python3 tests/mission_smoke.py --planner rrt3d --mpc-ch10
+python3 tests/mission_smoke.py --planner rrt3d --mpc-land
+```
+
+实机链路地面核对时拆桨、保持未解锁，退出其他控制器和任务。下面的入口会启动 MPC。
+在建图原点附近按原朝向放置，确认现场与地图一致。
+
+```bash
+bash ~/match_ws/shfiles/start_rrt_flight_all.sh rrt3d "$HOME/rrt_maps/site.json"
+```
+
+在另一终端检查配准。保持未解锁，核对实际位置、朝向及高度。
+在 RViz 添加 PointCloud2 话题 /UAV0/rrt/aligned_cloud，与占据体素对照。
+
+```bash
+source ~/match_ws/devel/setup.bash
+source ~/match_ws/shfiles/configure_dual_uav_ros_network.sh
+configure_dual_uav_ros_network uav0
+rosservice call /UAV0/rrt/freeze_map "{}"
+rostopic echo -n 1 /UAV0/rrt/map_odom/pose/pose
+rostopic echo -n 1 /UAV0/rrt/mission_status
+```
+
+配准本身不发航线。沿用原任务的遥控和 OFFBOARD 条件，起点检查只限 XY 距离 0.5 m，
+不会主动等待高度和速度稳定。三维规划使用触发时的实测位置，假设首尾静止，
+高度范围为 0.4 至 1.2 m，目标为 (4, 4, 0.5) m。总速度上限 0.2 m/s，
+垂直速度上限 0.15 m/s，加速度上限 0.8 m/s，沿用三维预览参数，二维净空参数不适用。
+求解完成后立即以 50 Hz 执行，RViz 显示 /UAV0/rrt/path，实际轨迹可能和离线预览不同。
+到点按原任务请求 MPC 降落。CH10 降落锁存或任务取消后停止三维参考输出。
+地面联调不能替代动力学闭环、遥控接管和实机跟踪验证。
