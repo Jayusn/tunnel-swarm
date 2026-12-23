@@ -9,6 +9,8 @@
     <arg name="recovery_position_setpoint_topic" value="/UAV0/mavros/setpoint_raw/local"/>
   </include>
   <!-- 仅本入口覆盖，不修改MPC通用配置。起飞保持实际XY，CH8高位才跟踪轨迹。 -->
+  <!-- 下坠对照测试：保留三轴外力估计，仅关闭 Z 轴外力补偿。 -->
+  <param name="/mpc_controller_node/force_estimator/force_axis_gain_z" value="0.0"/>
   <param name="/mpc_controller_node/takeoff/target_z" value="0.5"/>
   <param name="/mpc_controller_node/takeoff/preserve_transition_z" value="true"/>
   <param name="/mpc_controller_node/fixed_hover/enabled" value="false"/>
