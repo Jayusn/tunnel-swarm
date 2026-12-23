@@ -1,173 +1,27 @@
-UAV0 ｜ 三维静态地图实机测试流程 ｜ rrt3d + AutoTrans MPC
-适用版本 4fb1ffd2，地图 ~/rrt_maps/site.json
+RRT3D ｜ 按 1 → 2 → 3 开三个终端，前两个保持运行
+本轮先关 TUN、拆桨、保持未解锁，不切 OFFBOARD。时间倒退和高度突变还没排除。
 
-现场速查 ｜ 每次只选一个任务，按对应顺序执行
-  地面排查    A1～A6 → D。拆桨、未解锁，全程不进 OFFBOARD。
-  首次悬停    完成下列放飞前核验 → B → D。全程 CH8 低，禁止拨高。
-  完整航线    悬停和短程跟踪验证通过后，另起一轮 C → D。
-  终端分工    1 启动程序，2 主录包，3 诊断录包，4 状态与配准，5 异常监视。
-  飞手专注遥控和目视观察，由助手查看终端。各命令分步执行，不要整篇复制进终端。
-
-放飞前核验 ｜ 任一项未确认，先停在地面
-□ 查明并排除 MAVROS 时间戳倒退和飞控高度突变，核对 PX4 的 ULog。
-  12 月 23 日曾出现约 49 cm 高度突变。关 TUN 后仅看到网络校时改善，
-  当时没有同步的 ROS 录包证明异常消失。不能据此判断可以起飞。
-□ 已完成动力学闭环、遥控接管和失联保护验证。此前的理想里程计跟随测试不足以验证真机。
-□ 在地面核对遥控映射、解锁开关和飞控模式反馈。不要凭通道编号猜测 OFFBOARD 开关。
-  在 QGroundControl 核实 COM_OF_LOSS_T 和 COM_OBL_RC_ACT 的实际值及现场适用性。
-  该保护针对 OFFBOARD 控制流丢失，不能代替定位异常时的人工接管。
-□ 核实机架、桨叶方向与紧固、电池余量、定位传感器和急停预案。人员撤出航线与起降区域。
-□ 起点附近、全部可能绕行区域和终点垂直降落通道均已核实。三维规划只避让已保存体素。
-  飞行中人员、移动物体或新放置的障碍物不会触发重规划。
-
-A ｜ 首轮拆桨地面测试及每轮通用检查
-
-1. 首轮地面测试先断电拆桨。检查机架、电池、保护架和雷达固定。无人机放回建图原点附近，保持原朝向。
-   退出旧任务与控制器，遥控器保持未解锁、非 OFFBOARD，CH8 低、CH10 低。
-   在 Mihomo 客户端关闭 TUN，保留无线和雷达有线连接。启动 ROS 前检查：
-
-ip -br -4 addr
-timedatectl timesync-status
-timedatectl show-timesync -p ServerAddress --value
-ntp_host=$(timedatectl show-timesync -p ServerAddress --value)
-if [ -n "$ntp_host" ]; then ip route get "$ntp_host" uid "$(id -u systemd-timesync)"; else echo "未获得校时服务器地址"; fi
-
-   以上命令按本次实际服务器查询，IPv4 和 IPv6 均可。没有服务器时先检查联网状态。
-   校时服务器可能切换，复测开始和结束都要检查路由、采样时间与 Ignored 字段。
-
-timedatectl show-timesync -p NTPMessage
-   本机默认 wlo1 为 10.11.221.212，雷达网卡 enp86s0 为 192.168.1.50。
-   核对校时路由已离开 Mihomo，观察多个校时周期，确认 Packet count 增加。
-   若仍出现数百毫秒的偏差或大幅摆动，先排查网络和时钟。不要在任务运行中切换
-   TUN、重启校时服务或改系统时间。IP 与脚本不一致时先解决 ROS 网络配置。
-
-   可选：在独立终端离线查看地图和路线。此时不要启动实机程序。
-   预览结束按 Ctrl+C，关闭预览终端。实际运行会根据起飞后的定位重新求解。
-
-source ~/match_ws/devel/setup.bash
-unset ROS_HOSTNAME
-export ROS_IP=127.0.0.1 ROS_MASTER_URI=http://127.0.0.1:14329
-roslaunch -p 14329 rrt_minco_adapter preview_rrt_3d.launch map_file:="$HOME/rrt_maps/site.json"
-
-2. 终端 1 ｜ 启动一次，保持运行。此入口会启动真实 MPC，不自动解锁、切模式或录包。
-
+终端 1 ｜ 启动，等 RViz 和各节点就绪
 bash ~/match_ws/shfiles/start_rrt_flight_all.sh rrt3d "$HOME/rrt_maps/site.json"
 
-   等待 RViz 和各节点就绪。若出现超时或同名节点退出，暂停测试并排查原因，不要重复启动。
-
-3. 终端 2 ｜ 启动主录包，确认出现 Recording to，留意剩余磁盘空间。
-
-df -h "$HOME"
+终端 2 ｜ 录包，看到 Recording to 再继续
 bash ~/match_ws/shfiles/record_rrt_flight.sh
 
-4. 终端 3 ｜ 单独录制时钟、配准与里程计。主录包脚本未包含这些诊断话题。
-
+终端 3 ｜ 配置环境、检查飞控
 source ~/match_ws/devel/setup.bash
 source ~/match_ws/shfiles/configure_dual_uav_ros_network.sh
 configure_dual_uav_ros_network uav0
-mkdir -p ~/flight_bags
-rosbag record -o "$HOME/flight_bags/rrt3d_diag" /UAV0/mavros/timesync_status /UAV0/mavros/time_reference /UAV0/rrt/map_alignment /UAV0/rrt/map_odom /UAV0/rrt/map_pos_cmd /rosout_agg
-
-5. 终端 4 ｜ 检查当前飞控并匹配保存地图。先看状态，确认 connected=True、armed=False。
-
-source ~/match_ws/devel/setup.bash
-source ~/match_ws/shfiles/configure_dual_uav_ros_network.sh
-configure_dual_uav_ros_network uav0
-rosparam get /rrt_minco_adapter/planner
-rosparam get /rrt_saved_map/map_file
-rosnode list
 rostopic echo -n 1 /UAV0/mavros/state
 
-   规划器应为 rrt3d，地图路径应与终端 1 一致。若提示无法连接 master，先检查终端 1、
-   IP 和 ROS_MASTER_URI。不要另启动第二套 MAVROS 或 FAST-LIO。
-   确认 /rrt_saved_map、/rrt_minco_adapter、/rrt_point_to_point_mission、
-   /mpc_controller_node、/UAV0/mavros 和 /UAV0/laserMapping 均在线。
-   无人机保持静止，收到实时扫描后执行一次：
-
+确认 connected: True、armed: False 后，在终端 3 匹配地图
 rosservice call /UAV0/rrt/freeze_map "{}"
 
-   仅在 success=True 后继续。本次启动只对齐一次，重启或断电后要重新匹配。
-   若匹配错误，保持未解锁，按 D 段结束程序，调整位置和朝向后重新开始。
-
-rostopic echo -n 1 /UAV0/rrt/map_alignment
+确认 success: True 后，在终端 3 检查定位和任务状态
 rostopic echo -n 1 /UAV0/rrt/map_odom/pose/pose
-rostopic echo -n 1 /UAV0/mavros/local_position/odom/pose/pose
-rostopic echo -n 1 /UAV0/mavros/battery
-rostopic info /UAV0/planning/pos_cmd
 rostopic echo -n 1 /UAV0/rrt/mission_status
-rostopic echo -n 1 /UAV0/mavros/rc/in
-rostopic echo -n 1 /UAV0/mavros/timesync_status
-rostopic hz /UAV0/fast_lio/Odom_high_freq
 
-   观察后只在终端 4 按 Ctrl+C 结束频率查询。应为 WAIT_START，高频定位通常接近 200 Hz。
-   /UAV0/planning/pos_cmd 只应有保存地图桥 /rrt_saved_map 一个发布者，MPC 应在订阅。
-   配准返回成功不保证位置正确。RViz 的 Fixed Frame 选 UAV0/saved_map，添加 PointCloud2
-   话题 /UAV0/rrt/aligned_cloud，对照体素核实墙角、拱门横梁、障碍物顶部及起降区。
-   地图含起点附近半径 0.4 m 的人工清除区，必须实地确认。未扫描区域不能视为畅通。
-   此时没有任务路径是正常的。确认飞控本地高度、地图高度和实际离地高度的基准差。
+预期在起点附近、状态 WAIT_START。核对 RViz 地图重合后，在终端 3 录校时数据 10～15 分钟
+rosbag record -o "$HOME/flight_bags/rrt3d_diag" /UAV0/mavros/timesync_status /UAV0/mavros/time_reference /UAV0/rrt/map_alignment /UAV0/rrt/map_odom /UAV0/rrt/map_pos_cmd /rosout_agg
 
-6. 终端 5 ｜ 检查本轮历史日志并持续观察，建议至少 10～15 分钟，覆盖多个校时周期。
-
-grep -Ei 'Time jump|RTT too high|loop back|timestamp regression' ~/.ros/log/latest/rosout.log
-tail -n 0 -F ~/.ros/log/latest/rosout.log | grep --line-buffered -Ei 'Time jump|RTT too high|loop back|timestamp regression'
-
-   若时间倒退、定位突跳、地图错位、遥控输入异常或节点掉线，保持未解锁，保留日志。
-   无报错也要复核两个录包的时间戳、同步偏差和位置连续性，并检查 PX4 ULog 的高度重置。
-   首轮复测到此结束，直接执行 D。无警告不能单独证明适航。
-   后续飞行轮次保持终端 5 监视，助手在终端 4 用下列命令持续查看任务状态。
-
-rostopic echo /UAV0/rrt/mission_status
-
-B ｜ 首次悬停与降落，单独一轮
-
-B1. 完成首页核验。断电后按机型要求装桨，不带桨做电机或通道测试。
-    重做 A1 网络检查及 A2～A6 的启动、录包、配准和监视，保持未解锁直至核对完毕。
-B2. 确认观察员就位、空域清空，CH8 低、CH10 低。按本机已经验证的遥控方式解锁、
-    切入 OFFBOARD。两项条件同时成立时 MPC 可能立即起飞。不要在此时靠近机体。
-B3. 保持 CH8 低，观察能否在约 0.5 m 稳定悬停。此时任务应仍为 WAIT_START。
-    不拨高 CH8。它会启动整条航线。也不要把 CH8 中位当成已经验证的悬停开关。
-B4. 确认下方清空且控制正常后，按已验证的降落流程降落。CH10 低转高会请求 MPC
-    原地降落并取消本轮任务。落地后按 D 收尾。核对高度、漂移、姿态和时间连续性。
-    短程试飞需另行设置并验证短程任务，当前默认目标不能用来做短程测试。
-
-C ｜ 完整三维静态航线，另起一轮
-
-C1. 完成 B 和无障碍短程跟踪验证。重新执行 B1～B3，保持 CH8 低、CH10 低。
-    核对当前任务为 WAIT_START，录包正常，定位无跳变，悬停稳定且起点 XY 距原点 ≤0.5 m。
-    规划器以静止起点求解，程序不会等待高度或速度稳定。飞手确认实际高度约 0.5 m、
-    速度接近零且整条航线清空后，才考虑下一步。不要在上升途中授权。
-C2. CH8 从低位拨到高位，授权一次完整任务。求解成功立即跟踪，没有二次确认。
-    规划起点取触发时地图系实测 XYZ，目标 (4, 4, 0.5) m。地图系 Z 范围 0.4～1.2 m，
-    总速度上限 0.2 m/s，垂直速度上限 0.15 m/s。地图系 Z 不等于实际离地高度。
-C3. 助手观察终端 4 和 RViz 的 /UAV0/rrt/path。正常任务状态依次为
-    WAIT_START → PLANNING → FLYING → LAND_REQUESTED → LANDING → DONE。
-    不因求解等待而反复拨动开关。若实际轨迹偏离预期、出现异常，立即按下方预案处理。
-C4. 轨迹时间结束后，程序等待水平误差 ≤0.10 m、高度误差 ≤0.05 m、三维速度 ≤0.10 m/s，
-    条件满足即请求 MPC 降落，不额外等待 2 秒。观察实际下降、触地与上锁，再执行 D。
-
-异常处理 ｜ 飞手提前确认接管方式
-  地面：任一项未通过，不解锁。配准失败或错误时结束本轮，重新摆放并重新启动。
-  空中：FAILED、CANCELLED、长时间没有预期动作或退出 OFFBOARD 均不能视为已落地。
-  位置突跳、异常加速、航线被占用时，按已验证的独立飞控模式接管并在净空区降落。
-  CH10 低转高只请求 MPC 降落，依赖机载控制链和下方净空。它不能替代独立遥控接管。
-  禁止在空中用 Ctrl+C 停控制程序、切换 TUN、重启定位或重新匹配。取消后不尝试空中重启。
-
-D ｜ 结束与存档
-
-   确认已经在地面、电机停转、armed=False。终端 4 可再次查看：
-
-rostopic echo -n 1 /UAV0/mavros/state
-rostopic echo -n 1 /UAV0/mavros/extended_state
-
-   若终端 4 仍在监视，先按 Ctrl+C 停止终端 4 的查询，再运行上面的状态命令。
-   分别在终端 2 和 3 按 Ctrl+C，等待两个录包都保存完成，再关闭日志监视和终端 1。
-   检查本轮文件，保留所有分包、ROS 日志及对应飞控 ULog。下一轮重新启动并对齐。
-
-ls -lht ~/flight_bags | head -15
-
-   主包为 rrt_flight_*.bag，诊断包为 rrt3d_diag_*.bag，核对本轮时间及大小。
-   若还有 .bag.active，先确认写盘进程是否结束，不要直接删除。对本轮各文件执行
-   rosbag info 文件路径，检查时长和话题。记录飞行时间、异常时刻及对应的 PX4 ULog。
-
-参考：PX4 地面测试 https://docs.px4.io/main/en/config/actuators
-PX4 OFFBOARD 失联行为 https://docs.px4.io/main/en/flight_modes/offboard
+结束 ｜ 确认在地面且未解锁，终端 3、2 依次 Ctrl+C，等保存完成后再停终端 1。
+放飞条件、悬停、航线和接管见同目录《RRT三维静态地图实机测试流程（详细版）.txt》。
