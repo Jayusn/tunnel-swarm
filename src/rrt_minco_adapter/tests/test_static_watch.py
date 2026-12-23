@@ -59,7 +59,7 @@ class StaticWatchTests(unittest.TestCase):
         monitor.watch = self.watch
         monitor.endpoints = ([0., 0., .5], [3., 0., .5])
         monitor.conflict = None
-        scene = dict(self.scene, voxels=[[.42,0.,.5], [3.1,0.,.5], [1.5,0.,.5]])
+        scene = dict(self.scene, voxels=[[.38,0.,.5], [.42,0.,.5], [3.1,0.,.5], [1.5,0.,.5]])
         hits, reason, blocked = monitor.blockers(scene)
         self.assertTrue(blocked)
         self.assertEqual(reason, '起点 1，终点 1')

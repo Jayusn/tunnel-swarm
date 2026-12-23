@@ -10,6 +10,12 @@ from trajectory_backend import build_trajectory
 
 
 class PreviewTests(unittest.TestCase):
+    def test_vehicle_clearance(self):
+        scene = VoxelScene(dict(scene=dict(bounds=[-1,5,-1,5], resolution=.1),
+                                voxels=[[0.,0.,.5]]))
+        np.testing.assert_allclose(scene.half, [.35, .35, .275])
+        np.testing.assert_allclose(scene.padded(.035).half, [.385, .385, .31])
+
     def test_guided_overflight_with_local_cap(self):
         from preview_3d import plan_trajectory
         data = dict(scene=dict(bounds=[-1,5,-1,5], resolution=.1, local_to_map_z=-.06),

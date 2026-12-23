@@ -23,8 +23,8 @@ class VoxelScene:
         self.extra = None
         self.slabs = ()
         self.tree = cKDTree(self.points)
-        # Level vehicle, reference at geometric centre, 10 cm tracking allowance.
-        xy = math.hypot(.37, .37)/2 + .10
+        # Centre to voxel surface, including the level vehicle and tracking allowance.
+        xy = .30  # 37 cm square footprint leaves about 3.8 cm beyond its half-diagonal.
         vertical = .25/2 + .10
         self.half = np.array([xy, xy, vertical]) + resolution/2 + padding
         # Both saved-map Z and the local PositionCommand Z must respect the cap.
