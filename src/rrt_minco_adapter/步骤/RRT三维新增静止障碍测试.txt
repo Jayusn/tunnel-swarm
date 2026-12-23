@@ -1,36 +1,52 @@
-UAV0 ｜ 新增静止障碍实验 · 仅限保存地图
-原 rrt3d 仍为静态模式。两个新入口分开运行，每轮从原点附近、原朝向开始。
-场景内人员也会被记录。仅清理本轮新增体素，保存地图和 site.json 不变。
-移走物体后，雷达须连续 3 帧穿过原体素中心附近并在后方收到回波。遮挡、盲区和无回波时不会自动清除。
+UAV0 ｜ RRT + MINCO 三维新增静止障碍测试（1.5 m 版）
+地面测试只用两个终端。全程不解锁、不切 OFFBOARD，不启动 MPC。
+使用原场地的 site.json。换场地先重新建图。无人机放回建图原点附近，朝向与建图时一致。
+预览从当前 XY、本地虚拟高度 0.5 m 出发，目标为地图坐标 (4, 4, 0.5) m。
+地图系 Z 为 0.4～1.5 m，本地参考 Z 也不超过 1.5 m。上限不是固定飞行高度。
 
-阶段一 ｜ 地面验证，全程未解锁、非 OFFBOARD，无 MPC、无飞行指令
-终端 1
+阶段一 ｜ 地面预览与重规划
+
+终端 1 ｜ ① 退出旧的地面预览后启动一次，保持运行
 bash ~/match_ws/shfiles/start_rrt_flight_all.sh rrt3d_ground "$HOME/rrt_maps/site.json"
 
-终端 2 ｜ 机体静止，确认 connected 为 True，armed 为 False
+等 RViz 打开并看到“仅地面预览”，再用终端 2。不要同时运行实飞入口。
+
+终端 2 ｜ ② 检查飞控和预览模式
 source ~/match_ws/devel/setup.bash
 source ~/match_ws/shfiles/configure_dual_uav_ros_network.sh
 configure_dual_uav_ros_network uav0
 rostopic echo -n 1 /UAV0/mavros/state
+rosparam get /rrt_minco_adapter/preview_only
+
+确认 connected 为 True、armed 为 False、mode 不是 OFFBOARD，preview_only 为 true。否则停止。
+
+终端 2 ｜ ③ 保持机体静止，配准一次
 rosservice call /UAV0/rrt/freeze_map "{}"
 
-配准成功后核对 RViz 静态地图和实时点云重合。等待约 2 秒，再执行
+看到 success 为 True 后，在 RViz 勾选 Static planning map，确认墙和箱子与实时栅格重合。
+若明显错位，先检查原点、朝向和地图。对齐后取消勾选，等约 2 秒。
+
+终端 2 ｜ ④ 生成初始路线并持续查看状态
 rosservice call /UAV0/rrt/preview "{}"
 rostopic echo /UAV0/rrt/replan_status
 
-READY trajectory=1 后查看红线。地面用可见、固定的软箱遮挡红线中段，避开起终点。
-观察 CONFLICT → REPLANNING → READY trajectory=2，核对新红线绕开障碍。
-预览起点为当前 XY、本地虚拟高度 0.5 m，目标为地图 (4,4,0.5) m。
-如果没有第二条路线，检查障碍是否被雷达连续扫到、是否真的与三维路线冲突。
-BLOCKED 时查看 RViz 的 Blocking voxels (orange)。橙色方块优先标记起终点净空冲突，
-否则标出原路线采样冲突。无具体证据时不标记。话题为 /UAV0/rrt/blocking_voxels。
-地面预览求解失败后移开障碍、人员离开照射区域，让雷达看到后方表面。
-地图变化且起终点净空恢复、数据有效后自动重试，不必再次调用 preview。
-成功后标记消失，出现新红线。若提示点云中断或配准异常，请先排查并重启地面测试。
-结束时 Ctrl+C 退出两个终端。不要同时运行地面和实飞入口。
+⑤ 看 RViz 红线，分别验证两种情况
+• 箱子已在场内时，首条路线就会考虑已确认的障碍。看到 READY trajectory=1 后旋转到侧视，
+  看红线是否从箱顶上方或侧面通过。俯视图重叠不代表碰撞。
+• 要验证重规划，先等第一条红线出现，再把软箱放在雷达可见、与红线中段冲突的位置。
+  避开起终点，人员退开。观察 CONFLICT → REPLANNING → READY trajectory=2 和新红线。
+  若红线已高于箱顶且净空足够，系统不会触发重规划。换到红线较低且雷达可见的位置再测。
+• 直连受阻时，程序比较上方、左侧、右侧候选，按长度、时长、累计转角和净空择优，不强制上跨。
+
+⑥ 失败处理与退出
+BLOCKED 时看 RViz 的 Blocking voxels (orange)。橙色体素优先标记起终点附近冲突。
+移开新增障碍，让雷达连续 3 帧穿过原体素并看到后方表面。遮挡时不会清除，原地图也不会被删除。
+地面模式在地图变化、起终点净空恢复且输入有效后自动重试。点云中断或配准异常时先排查。
+结束地面测试时，先在终端 2 按 Ctrl+C，再在终端 1 按 Ctrl+C。
 
 阶段二 ｜ 静止障碍实机实验入口，尚未实飞验证
-上次实飞下沉约 8.4 cm，电压读数异常。地面验证、垂直控制与电压问题未解决前暂停实飞。
+12 月 23 日 18:28 录包中，切换后高度较稳定，但电压最低读数为 11.85 V，最大水平跟踪误差约 20 cm。
+当前跟踪余量为 10 cm。核实电压、跟踪净空和制动距离前暂停实飞。地面 READY 只表示规划成功。
 模拟验证采用理想跟踪，无法确认实机刹停距离或跟踪净空。先核实实机跟踪误差和障碍净空。
 场地清空，障碍物在解锁前固定，全程无人进入航线，不在飞行中投放或移动障碍物。
 仅在验证通过后，按《RRT三维静态地图实机测试流程》执行，终端 1 改用
