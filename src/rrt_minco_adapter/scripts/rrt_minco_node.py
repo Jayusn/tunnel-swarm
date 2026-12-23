@@ -127,6 +127,8 @@ class RrtMincoNode:
     def on_odom(self, msg):
         with self.lock:
             self.odom = msg
+            if self.monitor:
+                self.monitor.poses.append(msg)
 
     def fail(self, request, error):
         self.polynomial_pub.publish(String(data=json.dumps(
@@ -196,6 +198,9 @@ class RrtMincoNode:
     def plan(self, goal, odom, request, yaw, scene, start_z):
         try:
             p, g = odom.pose.pose.position, goal.pose.position
+            if self.monitor:
+                self.monitor.endpoints = ([p.x, p.y, start_z], [g.x, g.y, g.z])
+                attempted = scene
             scene = dict(scene)
             if self.boundary_clearance is not None:
                 scene['boundary_clearance'] = self.boundary_clearance
@@ -216,7 +221,7 @@ class RrtMincoNode:
                     if latest is scene or attempt == 2:
                         raise ValueError('New obstacle during solve or uncertified route')
                     self.monitor.report('REPLANNING: 求解期间发现新障碍，更新地图')
-                    scene = latest
+                    scene = attempted = latest
             elif self.planner == 'super':
                 from plan_super import solve as super_solve
                 trajectory, result = super_solve(scene, [p.x, p.y], [g.x, g.y], height=g.z, **self.options)
@@ -256,6 +261,8 @@ class RrtMincoNode:
                             or not 0 <= (start_time-self.odom.header.stamp).to_sec() <= .5):
                         raise ValueError('Stale input, map changed or stop not certified')
                     self.monitor.brake = None
+                    self.monitor.conflict = self.monitor.failed_scene = None
+                    self.monitor.mark([])
                 self.trajectory_id += 1
                 result.update(frame_id=self.frame, dimensions=3, start_ns=request,
                               execution_start_ns=str(start_time.to_nsec()),
@@ -276,8 +283,7 @@ class RrtMincoNode:
         except Exception as error:
             with self.lock:
                 if self.monitor:
-                    self.monitor.blocked = True
-                    self.monitor.report('BLOCKED: '+str(error))
+                    self.monitor.failed(attempted, error)
                     self.path_pub.publish(RosPath(header=goal.header))
                 if not self.monitor or not self.active:
                     self.fail(request, error)
@@ -288,11 +294,14 @@ class RrtMincoNode:
     def on_timer(self, _event):
         with self.lock:
             if self.active is None:
+                if self.preview:
+                    self.monitor.retry(rospy.Time.now())
                 return
             if self.preview:
                 if not self.monitor.ready(rospy.Time.now()):
                     self.active = None
                     self.monitor.blocked = True
+                    self.monitor.failed_scene = None
                     path = RosPath()
                     path.header.frame_id = self.frame
                     self.path_pub.publish(path)

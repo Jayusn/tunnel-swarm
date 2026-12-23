@@ -1,6 +1,7 @@
 """Stationary returns in the registered frame, shared by preview and execution."""
 from collections import deque
 import numpy as np
+from scipy.spatial import cKDTree
 from online_sim import braking_progress, interval_free
 from preview_3d import VoxelScene
 
@@ -12,9 +13,39 @@ class StaticWatch:
         self.frames = deque(maxlen=3)
         self.last = None
         self.added = set()
+        self.passes = {}
         self.known = set(map(tuple, np.floor(self.grid.points / self.grid.resolution).astype(int)))
 
-    def observe(self, points, stamp):
+    def clear_rays(self, xyz, origin, cells):
+        # Count independent scans, never individual beams. A hit always wins.
+        candidates = list(self.added - cells)
+        if not candidates or origin is None or not np.isfinite(origin).all():
+            self.passes.clear()
+            return False
+        res = self.grid.resolution
+        delta = (np.asarray(candidates)+.5)*res - origin
+        ranges = np.linalg.norm(delta, axis=1)
+        rays = xyz - origin
+        lengths = np.linalg.norm(rays, axis=1)
+        valid = lengths > .25
+        if not valid.any():
+            self.passes.clear()
+            return False
+        # The nearest direction must pass through the inner 80% of the voxel
+        # and return beyond its far face. Nearer returns occlude the voxel.
+        directions = rays[valid]/lengths[valid, None]
+        distance, ids = cKDTree(directions).query(delta/np.maximum(ranges[:, None], 1.e-9))
+        passed = ((ranges > .25) & (distance*ranges < .4*res)
+                  & (lengths[valid][ids] > ranges + res))
+        self.passes = {candidates[i]: self.passes.get(candidates[i], 0)+1
+                       for i in np.flatnonzero(passed)}
+        removed = {key for key, count in self.passes.items() if count >= 3}
+        self.added.difference_update(removed)
+        for frame in self.frames:
+            frame.difference_update(removed)
+        return bool(removed)
+
+    def observe(self, points, stamp, origin=None):
         if self.last is not None and stamp <= self.last:
             return False
         xyz = np.asarray(points, float).reshape(-1, 3)
@@ -23,21 +54,23 @@ class StaticWatch:
             return False
         if self.last is not None and stamp-self.last > .5:
             self.frames.clear()
+            self.passes.clear()
         self.last = stamp
         g = self.grid
         inside = ((xyz >= g.low-g.half-g.resolution) &
                   (xyz <= g.high+g.half+g.resolution)).all(axis=1)
         cells = set(map(tuple, np.floor(xyz[inside]/g.resolution).astype(int))) - self.known
+        removed = self.clear_rays(xyz, origin, cells)
         self.frames.append(cells)
         if len(self.frames) < 2:
             return False
         hits = cells & set.union(*list(self.frames)[:-1])
         new = hits - self.added
         self.added.update(new)
-        return bool(new)
+        return bool(new) or removed
 
     def snapshot(self):
-        # Never clear the saved map or forget confirmed hits behind an occlusion.
+        # The saved layer is immutable. Only the live layer can shrink.
         extra = (np.asarray(sorted(self.added)).reshape(-1, 3)+.5)*self.grid.resolution
         return dict(self.base, voxels=self.base['voxels']+extra.tolist())
 
@@ -71,16 +104,100 @@ class Monitor:
         from sensor_msgs.msg import PointCloud2
         from std_msgs.msg import String
         from std_srvs.srv import Trigger
+        from visualization_msgs.msg import Marker
         self.node = node
         self.preview = preview
         self.watch = self.scene = self.brake = self.job = None
         self.blocked = False
         self.hold = None
+        self.poses = deque(maxlen=120)
+        self.failed_scene = self.endpoints = self.conflict = None
+        self.retry_after = 0.
+        self.marked = set()
+        self.markers = rospy.Publisher('/UAV0/rrt/blocking_voxels', Marker, queue_size=1, latch=True)
         self.events = rospy.Publisher('/UAV0/rrt/replan_status', String, queue_size=10, latch=True)
         self.sub = rospy.Subscriber('/UAV0/rrt/aligned_cloud', PointCloud2, self.cloud,
                                     queue_size=1, buff_size=4194304)
         if preview:
             self.service = rospy.Service('/UAV0/rrt/preview', Trigger, self.start_preview)
+
+    def origin(self, stamp):
+        with self.node.lock:
+            pose = min(self.poses, key=lambda m: abs((m.header.stamp-stamp).to_sec()), default=None)
+        if (pose is None or pose.header.frame_id != self.node.frame
+                or abs((pose.header.stamp-stamp).to_sec()) > .05):
+            return None
+        p, q = pose.pose.pose.position, pose.pose.pose.orientation
+        # MID360 translation in the FAST-LIO IMU frame (mid360.yaml).
+        offset = np.array([-.011, -.02329, .04412])
+        v = np.array([q.x, q.y, q.z])
+        if not np.isclose(v@v+q.w*q.w, 1., atol=.001):
+            return None
+        return np.array([p.x,p.y,p.z])+offset+2*np.cross(v, np.cross(v, offset)+q.w*offset)
+
+    def mark(self, points):
+        import rospy
+        from geometry_msgs.msg import Point
+        from visualization_msgs.msg import Marker
+        keys = set(map(tuple, points))
+        if keys == self.marked:
+            return
+        self.marked = keys
+        msg = Marker()
+        msg.header.frame_id = self.node.frame
+        msg.header.stamp = rospy.Time.now()
+        msg.ns, msg.type = 'conflicts', Marker.CUBE_LIST
+        msg.action = Marker.ADD if keys else Marker.DELETE
+        msg.pose.orientation.w = 1.
+        msg.scale.x = msg.scale.y = msg.scale.z = self.watch.grid.resolution * 1.12
+        msg.color.r, msg.color.g, msg.color.a = 1., .36, 1.
+        msg.points = [Point(*key) for key in sorted(keys)]
+        self.markers.publish(msg)
+
+    def blockers(self, scene):
+        # Same axis-aligned envelope as the RRT endpoint test, including search padding.
+        points = np.asarray(scene['voxels'])
+        half = self.watch.grid.half + .035
+        hits = [points[(np.abs(points-p) <= half).all(axis=1)] for p in self.endpoints]
+        if any(len(h) for h in hits):
+            return np.vstack(hits), '起点 %d，终点 %d' % tuple(map(len, hits)), True
+        if self.conflict is not None:
+            tr, begin = self.conflict
+            times = np.linspace(begin, tr.total_time, max(2, int((tr.total_time-begin)*20)+2))
+            samples = np.asarray([tr.derivative(t) for t in times])
+            tree = cKDTree(points/self.watch.grid.half)
+            ids = set(i for group in tree.query_ball_point(samples/self.watch.grid.half, 1., p=np.inf)
+                      for i in group)
+            if ids:
+                return points[sorted(ids)], '原路线冲突 %d' % len(ids), False
+        return [], '未定位具体冲突体素', False
+
+    def failed(self, scene, error):
+        import rospy
+        self.blocked = True
+        self.failed_scene = scene
+        self.retry_after = rospy.Time.now().to_sec()+1.
+        pts, reason, _ = self.blockers(self.scene)
+        self.mark(pts)
+        self.report('BLOCKED: %s；%s' % (error, reason))
+
+    def retry(self, now):
+        # Only a failed, explicitly requested preview can resume. No timer-only retries.
+        n = self.node
+        if (not self.preview or not self.blocked or self.failed_scene is None
+                or self.scene is self.failed_scene or now.to_sec() < self.retry_after
+                or n.busy or n.stopped or n.odom is None or not self.ready(now)
+                or not 0 <= (now-n.odom.header.stamp).to_sec() <= .5):
+            return
+        self.retry_after = now.to_sec()+1.
+        pts, _, endpoint_blocked = self.blockers(self.scene)
+        self.mark(pts)
+        if endpoint_blocked:
+            self.failed_scene = self.scene
+            return
+        self.blocked = False
+        self.failed_scene = None
+        self.restart(self.endpoints[0])
 
     def report(self, text):
         import rospy
@@ -118,7 +235,7 @@ class Monitor:
         if self.watch is None:
             self.watch = StaticWatch(n.scene)
         changed = self.watch.observe(list(read_points(msg, ('x','y','z'), skip_nans=True)),
-                                     msg.header.stamp.to_sec())
+                                     msg.header.stamp.to_sec(), self.origin(msg.header.stamp))
         if len(self.watch.frames) < 2 or (not changed and self.scene is not None):
             return
         scene = self.watch.snapshot()
@@ -140,10 +257,12 @@ class Monitor:
         with n.lock:
             if n.active is not active or n.stopped:
                 return
+            self.conflict = (tr, begin)
             if self.brake:
                 b, duration = self.brake
                 self.hold = brake_sample(tr, b, (rospy.Time.now()-start).to_sec()-b, duration)[0]
                 self.blocked = True
+                self.mark(self.blockers(scene)[0])
                 self.report('CONFLICT: 制动段受阻，无法保证净空，需人工接管')
             elif self.preview:
                 self.report('CONFLICT: 地面重规划')
@@ -163,6 +282,8 @@ class Monitor:
         if duration is None or not certified(self.scene, tr, b, b+self.brake[1]/2):
             self.hold = tr.derivative(b)
             self.blocked = True
+            if self.conflict is not None:
+                self.mark(self.blockers(self.scene)[0])
             self.report('CONFLICT: 无法保证制动净空，需人工接管')
         else:
             self.report('BRAKING: '+reason)

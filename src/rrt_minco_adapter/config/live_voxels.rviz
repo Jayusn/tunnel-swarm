@@ -10,6 +10,12 @@ Visualization Manager:
     Fixed Frame: UAV0/camera_init
     Frame Rate: 30
   Displays:
+    - Class: rviz/Marker
+      Name: Blocking voxels (orange)
+      Enabled: true
+      Marker Topic: /UAV0/rrt/blocking_voxels
+      Queue Size: 1
+      Value: true
     - Class: rviz/PointCloud2
       Name: Live lidar voxels (0.6 s)
       Enabled: true

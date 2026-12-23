@@ -150,9 +150,11 @@ def main():
             mpc_cmd_pub = rospy.Publisher('/UAV0/planning/pos_cmd', PositionCommand, queue_size=1)
             subscribers.append(rospy.Subscriber('/UAV0/rrt/test_pos_cmd', PositionCommand,
                                                 lambda m: mpc_cmd_pub.publish(m)))
-        events, routes = [], []
+        events, routes, markers = [], [], []
         if args.stationary:
+            from visualization_msgs.msg import Marker
             subscribers.extend([
+                rospy.Subscriber('/UAV0/rrt/blocking_voxels', Marker, markers.append),
                 rospy.Subscriber('/UAV0/rrt/replan_status', String, lambda m: events.append(m.data)),
                 rospy.Subscriber('/UAV0/rrt/path', RosPath, routes.append)])
         spawn(['rosrun', 'rrt_minco_adapter', 'start_flight.sh',
@@ -196,6 +198,17 @@ def main():
             rospy.wait_for_service('/UAV0/rrt/preview', timeout=10)
             assert rospy.ServiceProxy('/UAV0/rrt/preview', Trigger)().success
             obstruct()
+            # A return inside goal clearance invalidates the route. A nearer
+            # return cannot clear it. Re-observe beyond it without another service call.
+            returns.append((4.05,4.05,.55))
+            wait_for(lambda: markers and markers[-1].points and events[-1].startswith('BLOCKED'))
+            assert any(abs(p.x-4.)<.15 and abs(p.y-4.)<.15 for p in markers[-1].points)
+            returns[-1] = (2.02,2.02,.30)
+            time.sleep(1.3)
+            assert events[-1].startswith('BLOCKED')
+            returns[-1] = (5.05,5.05,.675)
+            wait_for(lambda: events[-1].startswith('READY trajectory=3') and markers[-1].action==Marker.DELETE)
+            print('PASS: goal marked, occlusion preserved, rays cleared and preview retried')
             assert not commands and not mode_requests and not goals and not attitudes
             assert not dict(rospy.get_published_topics()).keys() & {
                 '/UAV0/planning/pos_cmd', '/UAV0/rrt/map_pos_cmd'}
