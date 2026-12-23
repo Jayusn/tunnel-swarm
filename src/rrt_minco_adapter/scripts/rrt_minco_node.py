@@ -52,6 +52,7 @@ class RrtMincoNode:
             self.validate_scene(self.scene)
         self.lock = threading.Lock()
         self.odom = None
+        self.mpc_reference = None
         self.busy = False
         self.active = None
         self.stopped = False
@@ -65,6 +66,8 @@ class RrtMincoNode:
         self.rc_land_sub = rospy.Subscriber(
             "/UAV0/mission/rc_land_active", Bool, self.on_rc_land, queue_size=1)
         if self.xyz:
+            self.reference_sub = rospy.Subscriber(
+                '/mpc_controller_node/mpc/reference_trajectory', RosPath, self.on_reference, queue_size=1)
             self.status_sub = rospy.Subscriber('/UAV0/rrt/mission_status', String, self.on_status)
         self.timer = rospy.Timer(rospy.Duration(.02), self.on_timer)
         rospy.loginfo('%s ready: static scene, frame=%s', self.planner, self.frame)
@@ -104,6 +107,11 @@ class RrtMincoNode:
             rospy.loginfo('Received static scene: %d obstacle rectangles', len(scene['boxes']))
         except (ValueError, KeyError, TypeError) as error:
             rospy.logwarn('Invalid scene: %s', error)
+
+    def on_reference(self, msg):
+        if msg.poses:
+            with self.lock:
+                self.mpc_reference = (msg.header.stamp, msg.poses[0].pose.position.z)
 
     def on_odom(self, msg):
         with self.lock:
@@ -154,10 +162,17 @@ class RrtMincoNode:
                 return
             x, y, z, w = np.array([q.x, q.y, q.z, q.w]) / norm
             yaw = math.atan2(2 * (w*z + x*y), 1 - 2 * (y*y + z*z))
+            # 首条三维轨迹沿用悬停参考，先转到保存地图坐标系再规划和验碰。
+            start_z = p.z
+            if self.xyz and self.trajectory_id == 0 and 'local_to_map_z' in scene and self.mpc_reference:
+                stamp, local_z = self.mpc_reference
+                reference_z = local_z + scene['local_to_map_z']
+                if 0. <= (rospy.Time.now() - stamp).to_sec() <= 1. and math.isfinite(reference_z):
+                    start_z = reference_z
             self.busy = True
-        threading.Thread(target=self.plan, args=(msg, odom, request, yaw, scene), daemon=True).start()
+        threading.Thread(target=self.plan, args=(msg, odom, request, yaw, scene, start_z), daemon=True).start()
 
-    def plan(self, goal, odom, request, yaw, scene):
+    def plan(self, goal, odom, request, yaw, scene, start_z):
         try:
             p, g = odom.pose.pose.position, goal.pose.position
             scene = dict(scene)
@@ -165,7 +180,7 @@ class RrtMincoNode:
                 scene['boundary_clearance'] = self.boundary_clearance
             if self.xyz:
                 from plan_rrt import solve_3d
-                trajectory, result = solve_3d(scene, [p.x, p.y, p.z], [g.x, g.y, g.z])
+                trajectory, result = solve_3d(scene, [p.x, p.y, start_z], [g.x, g.y, g.z])
             elif self.planner == 'super':
                 from plan_super import solve as super_solve
                 trajectory, result = super_solve(scene, [p.x, p.y], [g.x, g.y], height=g.z, **self.options)

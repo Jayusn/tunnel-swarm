@@ -127,6 +127,7 @@ namespace PayloadMPC
 																  force_attitude_aligner_(makeForceAttitudeAlignmentConfig(params)),
 																  odom_spike_guard_(makeOdomSpikeGuardConfig(params))
 	{
+		nh_.param("takeoff/preserve_transition_z", preserve_transition_z_, false);
 		fsm_state = MANUAL_CTRL;
 		exec_traj_state_ = HOVER;
 		hover_pose_.setZero();
@@ -716,7 +717,7 @@ namespace PayloadMPC
 			{
 				if (((USE_PX4_OR_ARDUPILOT == 1) && (state_data.current_state.mode == "GUIDED_NOGPS")) || ((USE_PX4_OR_ARDUPILOT == 0) && (state_data.current_state.mode == "OFFBOARD")))
 				{
-					update_mode_hover_pose();
+					update_mode_hover_pose(preserve_transition_z_);
 					controller_.setHoverReference(hover_pose_, hover_yaw_);
 					controller_.execMPC(est_state_, mpc_predicted_states_, mpc_predicted_inputs_);
 					fsm_state = CMD_CTRL;
@@ -815,7 +816,7 @@ namespace PayloadMPC
 				takeoff_requested_ = false;
 				trajectory_data.exec_traj = 0;
 				exec_traj_state_ = HOVER;
-				update_mode_hover_pose();
+				update_mode_hover_pose(preserve_transition_z_);
 				controller_.setHoverReference(hover_pose_, hover_yaw_);
 				controller_.execMPC(est_state_, mpc_predicted_states_, mpc_predicted_inputs_);
 				fsm_state = AUTO_HOVER;
@@ -827,7 +828,7 @@ namespace PayloadMPC
 				takeoff_requested_ = false;
 				trajectory_data.exec_traj = 0;
 				exec_traj_state_ = HOVER;
-				update_mode_hover_pose();
+				update_mode_hover_pose(preserve_transition_z_);
 				controller_.setHoverReference(hover_pose_, hover_yaw_);
 				controller_.execMPC(est_state_, mpc_predicted_states_, mpc_predicted_inputs_);
 				fsm_state = CMD_CTRL;
@@ -2335,13 +2336,17 @@ namespace PayloadMPC
 		hover_yaw_ = get_yaw_from_quaternion(force_attitude_odom_data.q);
 	}
 
-	void MPCFSM::update_mode_hover_pose()
+	void MPCFSM::update_mode_hover_pose(bool carry_z)
 	{
 		// 固定悬停点只用于 AUTO_HOVER 和 CMD_CTRL/HOVER 的模式入口。
 		// AUTO_LAND 与轨迹衔接继续调用 update_hover_pose()，避免目标位置或高度跳变。
 		if (!params_.fixed_hover_.enabled)
 		{
+			// 起飞切悬停或指令时延续上一周期参考，避免把跟踪误差写入目标高度。
+			const double previous_z = hover_pose_.z();
 			update_hover_pose();
+			if (carry_z)
+				hover_pose_.z() = previous_z;
 			return;
 		}
 

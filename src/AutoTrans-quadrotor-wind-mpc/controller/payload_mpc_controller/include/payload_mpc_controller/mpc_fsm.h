@@ -324,7 +324,8 @@ namespace PayloadMPC
 		void printandresetRMSE();
 		void addRMSE();
 		void update_hover_pose();
-		void update_mode_hover_pose();
+		bool preserve_transition_z_{false};
+		void update_mode_hover_pose(bool carry_z = false);
 		void update_hover_with_rc();
 		bool takeoffPreconditions(const ros::Time &now, const char *&reason) const;
 		void startAutoTakeoff(const ros::Time &now);

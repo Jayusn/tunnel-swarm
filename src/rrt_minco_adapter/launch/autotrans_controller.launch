@@ -10,6 +10,9 @@
   </include>
   <!-- 仅本入口覆盖，不修改MPC通用配置。起飞保持实际XY，CH8高位才跟踪轨迹。 -->
   <param name="/mpc_controller_node/takeoff/target_z" value="0.5"/>
+  <param name="/mpc_controller_node/takeoff/preserve_transition_z" value="true"/>
+  <!-- 垂直外力补偿从零逐步接入，单位 N/s。 -->
+  <param name="/mpc_controller_node/force_estimator/max_applied_force_rate_z" value="1.0"/>
   <param name="/mpc_controller_node/fixed_hover/enabled" value="false"/>
   <param name="/mpc_controller_node/rc_mode/mode_channel" value="7"/>
   <param name="/mpc_controller_node/rc_mode/takeoff_hover_channel" value="7"/>

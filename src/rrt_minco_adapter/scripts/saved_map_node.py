@@ -121,6 +121,8 @@ class SavedMap:
                 if self.state.armed:
                     raise ValueError('Armed during alignment; abort')
                 result = dict(yaw_rad=yaw, translation=shift.tolist(), **score)
+                if 'voxels' in self.scene:
+                    self.scene['local_to_map_z'] = float(shift[2])
                 self.alignment = (yaw, shift)
                 self.scans.clear()
                 self.result_pub.publish(String(data=json.dumps(result)))

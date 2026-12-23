@@ -25,6 +25,9 @@ def main():
         map_file = Path.home()/'rrt_maps/site.json'
         scans = json.loads(map_file.read_text())['localization_points'][::10]
     use_mpc = args.mpc_ch10 or args.mpc_land
+    if xyz and args.mpc_ch10:
+        # 模拟本地原点与保存地图存在垂直偏移。
+        scans = [(x, y, z + .04) for x, y, z in scans]
     with socket.socket() as sock:
         sock.bind(('127.0.0.1', 0))
         port = sock.getsockname()[1]
@@ -52,7 +55,7 @@ def main():
         from geometry_msgs.msg import PoseStamped
         from mavros_msgs.msg import State, ExtendedState, RCIn, AttitudeTarget, ESCStatus, ESCStatusItem
         from mavros_msgs.srv import SetMode, SetModeResponse
-        from nav_msgs.msg import Odometry
+        from nav_msgs.msg import Odometry, Path as RosPath
         from quadrotor_msgs.msg import PositionCommand
         from sensor_msgs.msg import PointCloud2, Imu
         from sensor_msgs import point_cloud2
@@ -113,6 +116,10 @@ def main():
             rospy.Subscriber('/UAV0/mission/rc_land_active', Bool, lambda m: rc_lands.append(m.data)),
             rospy.Subscriber('/rosout_agg', Log, lambda m: mpc_logs.append(m.msg) if m.name == '/mpc_controller_node' else None)]
 
+        references = []
+        if xyz and use_mpc:
+            subscribers.append(rospy.Subscriber('/mpc_controller_node/mpc/reference_trajectory', RosPath,
+                lambda m: references.append(m.poses[0].pose.position.z) if m.poses else None))
         last_state_time = [0.]
         def heartbeat(_):
             if args.mpc_land and True in rc_lands and state.mode == 'OFFBOARD':
@@ -153,9 +160,22 @@ def main():
         time.sleep(2.2)
         assert not goals and not mode_requests, 'Must wait for manual arming/OFFBOARD'
         state.armed, state.mode = True, 'OFFBOARD'
-        extended.landed_state = ExtendedState.LANDED_STATE_IN_AIR
-        odom.pose.pose.position.z = .5
-        time.sleep(2.3)
+        if xyz and use_mpc:
+            wait_for(lambda: any('开始起飞' in m for m in mpc_logs))
+            extended.landed_state = ExtendedState.LANDED_STATE_IN_AIR
+            for i in range(1, 34):
+                odom.pose.pose.position.z = .473 * i / 33
+                time.sleep(.1)
+            wait_for(lambda: references and abs(references[-1] - .5) < .001)
+            assert rospy.get_param('/mpc_controller_node/force_estimator/max_applied_force_rate_z') == 1.
+            references.clear()
+            if args.mpc_ch10:
+                rc.channels[7] = 1500
+                time.sleep(.12)
+        else:
+            extended.landed_state = ExtendedState.LANDED_STATE_IN_AIR
+            odom.pose.pose.position.z = .5
+            time.sleep(2.3)
         assert not goals, "CH8 low must not start RRT execution clock"
         rc.channels[7] = 2000
         ready_at = time.monotonic()
@@ -168,7 +188,14 @@ def main():
         assert result['order'] == (7 if args.planner=='super' else 5), result
         if xyz:
             import numpy as np
-            np.testing.assert_allclose(result['start'], [.01, .01, .5], atol=.01)
+            expected_z = .46 if args.mpc_ch10 else .5
+            np.testing.assert_allclose(result['start'], [.01, .01, expected_z], atol=.01)
+            if use_mpc:
+                assert references and min(references) > .499, references
+                wait_for(lambda: commands)
+                assert abs(commands[0].position.z - .5) < .001
+                print('Handoff: hover min', min(references), 'map start', result['start'][2],
+                      'local first command', commands[0].position.z)
             assert result['goal'] == [4., 4., .5]
             assert result['frame_id'] == 'UAV0/saved_map'
             assert np.any(np.asarray(result['coef_z']).reshape(-1, 6)[:, :-1])
