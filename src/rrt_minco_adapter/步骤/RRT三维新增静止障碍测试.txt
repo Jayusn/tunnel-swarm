@@ -44,23 +44,18 @@ BLOCKED 时看 RViz 的 Blocking voxels (orange)。橙色体素优先标记起�
 地面模式在地图变化、起终点净空恢复且输入有效后自动重试。点云中断或配准异常时先排查。
 结束地面测试时，先在终端 2 按 Ctrl+C，再在终端 1 按 Ctrl+C。
 
-阶段二 ｜ 新增静止障碍实飞（rrt3d_online，四个终端）
+阶段二 ｜ 新增静止障碍实飞速查（不调用 preview）
 
-12 月 23 日 19:01 这轮已到达终点并落地。只有 READY trajectory=1，验证了首次规划避障。
-实飞中制动再规划仍待验证。电压最低读数 12.36 V，最大水平跟踪误差约 22 cm，超出预留的 10 cm。
-先核实负载电压及测量准确性、跟踪净空、制动距离和遥控接管。未核实前停在地面测试。
+上次水平误差 22 cm，预留 10 cm。电压、净空、制动距离和遥控接管未核实前不解锁。
+退出地面程序，关 TUN，回原点原朝向。固定软箱、清场，飞行中不移动障碍。CH8、CH10 低位。
 
-准备 ｜ 退出阶段一，关闭 TUN。回到原场地建图原点和原朝向，CH8、CH10 低位，未解锁，非 OFFBOARD。
-解锁前固定好软质障碍物，避开起降区。全程清场，飞行中不要搬动、投放障碍物或让人横穿。
-实飞不调用 preview。起飞后会重新规划，不会直接执行地面预览的红线。
-
-终端 1 ｜ 启动一次，看到“链路已启动”后保持运行
+终端 1 ｜ 启动，等“链路已启动”
 bash ~/match_ws/shfiles/start_rrt_flight_all.sh rrt3d_online "$HOME/rrt_maps/site.json"
 
-终端 2 ｜ 主录包，确认磁盘空间充足并看到 Recording to
+终端 2 ｜ 主录包，等 Recording to
 bash ~/match_ws/shfiles/record_rrt_flight.sh
 
-终端 3 ｜ ① 检查模式和飞控
+终端 3 ｜ 检查、配准、诊断录包（分段执行）
 source ~/match_ws/devel/setup.bash
 source ~/match_ws/shfiles/configure_dual_uav_ros_network.sh
 configure_dual_uav_ros_network uav0
@@ -69,44 +64,29 @@ rosparam get /rrt_minco_adapter/preview_only
 rosparam get /mpc_controller_node/force_estimator/force_axis_gain_z
 rostopic echo -n 1 /UAV0/mavros/state
 
-前三项应依次为 true、false、0.0。确认 connected 为 True、armed 为 False、mode 不是 OFFBOARD。
-
-终端 3 ｜ ② 机体静止，每轮只配准一次
+确认 true、false、0.0，已连接、未解锁、非 OFFBOARD。静止配准一次
 rosservice call /UAV0/rrt/freeze_map "{}"
 
-返回 success 为 True 后执行
+成功后检查原点、WAIT_START 和 RViz 地图重合。定位、点云或校时异常不解锁
 rostopic echo -n 1 /UAV0/rrt/map_odom/pose/pose
 rostopic echo -n 1 /UAV0/rrt/mission_status
 
-确认位置在原点附近、任务为 WAIT_START。在 RViz 核对原有墙面与实时栅格重合、新障碍可见。
-若位置跳变、地图错位、点云中断或时间同步异常，不解锁。
+诊断录包，等 Recording to
+rosbag record -o "$HOME/flight_bags/rrt3d_diag" /UAV0/mavros/{timesync_status,time_reference} /UAV0/rrt/{map_alignment,map_odom,map_pos_cmd} /mpc_controller_node/mpc/{force,force_applied}
 
-终端 3 ｜ ③ 补充诊断录包，看到 Recording to 后保持运行
-rosbag record -o "$HOME/flight_bags/rrt3d_diag" /UAV0/mavros/timesync_status /UAV0/mavros/time_reference /UAV0/rrt/map_alignment /UAV0/rrt/map_odom /UAV0/rrt/map_pos_cmd /mpc_controller_node/mpc/force /mpc_controller_node/mpc/force_applied
-
-终端 4 ｜ 持续观察重规划，首次规划前可能无输出
+终端 4 ｜ 监控重规划
 source ~/match_ws/devel/setup.bash
 source ~/match_ws/shfiles/configure_dual_uav_ros_network.sh
 configure_dual_uav_ros_network uav0
 rostopic echo /UAV0/rrt/replan_status
 
-遥控器 ｜ 仅在前述核验通过后操作，助手观察 RViz 和终端
-1. CH8、CH10 保持低位。按已验证方式解锁，再切 OFFBOARD（仅在确认映射后使用 CH6）。可能立即起飞。
-2. 确认约 0.5 m 悬停稳定、速度接近零、距起点水平不超过 0.5 m，再将 CH8 从低位拨到高位。
-3. 程序不等高度或速度达标，规划成功立即执行，无二次确认。不要反复拨动 CH8。
-4. 到达地图目标 (4, 4, 0.5) m 且满足到点条件后自动慢降，参考下降速度 0.2 m/s。
+遥控器 ｜ 检查通过后解锁 → 切 OFFBOARD（可能立即起飞）→ 0.5 m 稳定悬停。
+距起点水平 ≤ 0.5 m 再拨 CH8 高位。规划成功立即飞往 (4,4,0.5)，到点自动慢降。
+判读 ｜ trajectory=1 为首条路线。BRAKING → REPLANNING → READY trajectory=2 后核对绿线跟随新红线。
+异常 ｜ CONFLICT、BLOCKED 或偏航线立即按已验证方案遥控接管。空中不要 Ctrl+C。
+控制正常且下方清空时，CH10 低→高请求降落，目视确认响应。
 
-结果判读 ｜ 终端 4 对照 RViz 红色路线、绿色实测航迹
-• 仅 READY trajectory=1 表示生成首条路线。若已能从箱顶或侧面通过，无须重规划。
-• 飞行中新确认的静止障碍与剩余路线冲突且制动段可用时，观察 BRAKING → REPLANNING → READY trajectory=2。
-  再核对红线已更新、绿线跟随新路线。仅看到 READY 不能证明已完成避障。
-• 若要主动制造冲突，回到阶段一未解锁测试。实飞没有移动预测，不覆盖起降段、遮挡和盲区。
-• 出现 CONFLICT、BLOCKED 或轨迹异常时，立即按已验证的独立遥控方案接管。实飞 BLOCKED 不自动恢复。
-  控制链正常且下方清空时，CH10 低转高可请求 MPC 降落并取消任务，须目视确认响应。空中不要 Ctrl+C。
-
-结束 ｜ 确认落地、电机停转、已上锁，退出 OFFBOARD。终端 4 按 Ctrl+C 后复核
+结束 ｜ 落地停桨、上锁、退出 OFFBOARD。终端 4 按 Ctrl+C 后复核
 rostopic echo -n 1 /UAV0/mavros/state
 rostopic echo -n 1 /UAV0/mavros/extended_state
-
-确认 armed 为 False、mode 不是 OFFBOARD、landed_state 为 1。终端 3、2 依次 Ctrl+C，
-等两份录包写入 ~/flight_bags 后，最后在终端 1 按一次 Ctrl+C。若提示残留进程组，先检查再重启。
+确认 armed=False、非 OFFBOARD、landed_state=1。依次 Ctrl+C 停 3、2，录包保存后停 1。
