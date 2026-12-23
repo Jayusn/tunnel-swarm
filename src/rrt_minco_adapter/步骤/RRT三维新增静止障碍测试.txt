@@ -30,11 +30,11 @@ rosservice call /UAV0/rrt/freeze_map "{}"
 rosservice call /UAV0/rrt/preview "{}"
 rostopic echo /UAV0/rrt/replan_status
 
-⑤ 看 RViz 红线，分别验证两种情况
+⑤ RViz ｜ 红色 PLAN 1 → 金黄 REPLAN 1 → 黑色 REPLAN 2，之后循环换色。圆球标记新路线起点。
 • 箱子已在场内时，首条路线就会考虑已确认的障碍。看到 READY trajectory=1 后旋转到侧视，
   看红线是否从箱顶上方或侧面通过。俯视图重叠不代表碰撞。
 • 要验证重规划，先等第一条红线出现，再把软箱放在雷达可见、与红线中段冲突的位置。
-  避开起终点，人员退开。观察 CONFLICT → REPLANNING → READY trajectory=2 和新红线。
+  避开起终点，人员退开。观察 CONFLICT → REPLANNING → READY trajectory=2 和金黄色新路线。
   若红线已高于箱顶且净空足够，系统不会触发重规划。换到红线较低且雷达可见的位置再测。
 • 直连受阻时，程序比较上方、左侧、右侧候选，按长度、时长、累计转角和净空择优，不强制上跨。
 
@@ -82,7 +82,7 @@ rostopic echo /UAV0/rrt/replan_status
 
 遥控器 ｜ 检查通过后解锁 → 切 OFFBOARD（可能立即起飞）→ 0.5 m 稳定悬停。
 距起点水平 ≤ 0.5 m 再拨 CH8 高位。规划成功立即飞往 (4,4,0.5)，到点自动慢降。
-判读 ｜ trajectory=1 为首条路线。BRAKING → REPLANNING → READY trajectory=2 后核对绿线跟随新红线。
+判读 ｜ trajectory=1 为首条路线。BRAKING → REPLANNING → READY trajectory=2 后核对绿色实测航迹跟随金黄色 REPLAN 1。
 异常 ｜ CONFLICT、BLOCKED 或偏航线立即按已验证方案遥控接管。空中不要 Ctrl+C。
 控制正常且下方清空时，CH10 低→高请求降落，目视确认响应。
 

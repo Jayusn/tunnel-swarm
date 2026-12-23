@@ -2,14 +2,81 @@
 """Short-lived lidar returns for RViz only. Never publish a planning map."""
 from collections import deque
 import json
+import re
+from threading import Lock
 import numpy as np
 import rospy
+from nav_msgs.msg import Path
+from visualization_msgs.msg import Marker, MarkerArray
 from sensor_msgs.msg import PointCloud2, PointField
 from std_msgs.msg import Header, String
 
 
+class RouteDisplay:
+    """Use the planner's READY id, not the number of ROS messages or retries."""
+    colors = ((1., .08, .08), (1., .72, 0.), (.08, .08, .08))
+
+    def __init__(self):
+        self.lock = Lock()
+        self.route = None
+        self.number = 1
+        self.phase = ''
+        self.pub = rospy.Publisher('/UAV0/rrt/route_markers', MarkerArray, queue_size=1, latch=True)
+        rospy.Subscriber('/UAV0/rrt/path', Path, self.path, queue_size=1)
+        rospy.Subscriber('/UAV0/rrt/replan_status', String, self.status, queue_size=10)
+
+    def path(self, msg):
+        with self.lock:
+            self.route = msg
+            self.draw()
+
+    def status(self, msg):
+        with self.lock:
+            match = re.match(r'READY trajectory=(\d+)', msg.data)
+            if match:
+                self.number = int(match.group(1))
+                self.phase = ''
+            else:
+                self.phase = msg.data.partition(':')[0]
+            self.draw()
+
+    def draw(self):
+        if self.route is None:
+            return
+        line, dot, label = markers = [Marker(header=self.route.header, ns='rrt_route',
+                                            id=i, type=kind)
+                                      for i, kind in enumerate((Marker.LINE_STRIP, Marker.SPHERE,
+                                                                Marker.TEXT_VIEW_FACING))]
+        for m in markers:
+            m.pose.orientation.w = 1.
+            m.color.r, m.color.g, m.color.b = self.colors[(self.number-1) % len(self.colors)]
+            m.color.a = 1.
+        if not self.route.poses:
+            for m in markers:
+                m.action = Marker.DELETE
+        else:
+            line.points = [pose.pose.position for pose in self.route.poses]
+            line.scale.x = .085
+            dot.scale.x = dot.scale.y = dot.scale.z = .18
+            dot.pose.position = line.points[0]
+            if self.number == 1:
+                dot.action = Marker.DELETE
+            label.pose.position.x = line.points[0].x
+            label.pose.position.y = line.points[0].y
+            label.pose.position.z = line.points[0].z + .65
+            label.scale.z = .22
+            label.color.r = label.color.g = label.color.b = .06
+            label.text = 'PLAN 1' if self.number == 1 else 'REPLAN %d' % (self.number-1)
+            if self.phase:
+                label.text = self.phase
+                line.color.a = .25
+                dot.action = Marker.DELETE
+        self.pub.publish(MarkerArray(markers=markers))
+
+
 class LiveVoxels:
     def __init__(self):
+        self.route_display = RouteDisplay()
         self.frames = deque(maxlen=30)
         self.transform = None
         self.frame = 'UAV0/camera_init'

@@ -72,16 +72,11 @@ Visualization Manager:
       Alpha: 0.3
       Reference Frame: <Fixed Frame>
       Value: true
-    - Class: rviz/Path
-      Name: RRT plan (red)
+    - Class: rviz/MarkerArray
+      Name: RRT plan and replan ID
       Enabled: true
-      Topic: /UAV0/rrt/path
-      Color: 255; 40; 40
-      Alpha: 1
-      Line Style: Billboards
-      Line Width: 0.075
-      Buffer Length: 1
-      Pose Style: None
+      Marker Topic: /UAV0/rrt/route_markers
+      Queue Size: 1
       Value: true
   Tools:
     - Class: rviz/Interact
