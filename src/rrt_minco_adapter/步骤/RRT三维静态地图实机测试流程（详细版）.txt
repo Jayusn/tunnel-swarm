@@ -1,11 +1,11 @@
 UAV0 ｜ 三维静态地图实机测试流程 ｜ rrt3d + AutoTrans MPC
-适用版本 4fb1ffd2，地图 ~/rrt_maps/site.json
+适用版本 4b2dc3f8，地图 ~/rrt_maps/site.json
 
 现场速查 ｜ 每次只选一个任务，按对应顺序执行
   地面排查    A1～A6 → D。拆桨、未解锁，全程不进 OFFBOARD。
   首次悬停    完成下列放飞前核验 → B → D。全程 CH8 低，禁止拨高。
   完整航线    悬停和短程跟踪验证通过后，另起一轮 C → D。
-  终端分工    1 启动程序，2 主录包，3 诊断录包，4 状态与配准，5 异常监视。
+  终端分工    1 启动程序，2 主录包，3 诊断录包，4 状态与配准，5 异常监视。速查版把配准和诊断合并到终端 3。
   飞手专注遥控和目视观察，由助手查看终端。各命令分步执行，不要整篇复制进终端。
 
 放飞前核验 ｜ 任一项未确认，先停在地面
@@ -60,13 +60,13 @@ bash ~/match_ws/shfiles/start_rrt_flight_all.sh rrt3d "$HOME/rrt_maps/site.json"
 df -h "$HOME"
 bash ~/match_ws/shfiles/record_rrt_flight.sh
 
-4. 终端 3 ｜ 单独录制时钟、配准与里程计。主录包脚本未包含这些诊断话题。
+4. 终端 3 ｜ 单独录制时钟、配准、地图指令及外力。主包已含参考轨迹、推力与日志。
 
 source ~/match_ws/devel/setup.bash
 source ~/match_ws/shfiles/configure_dual_uav_ros_network.sh
 configure_dual_uav_ros_network uav0
 mkdir -p ~/flight_bags
-rosbag record -o "$HOME/flight_bags/rrt3d_diag" /UAV0/mavros/timesync_status /UAV0/mavros/time_reference /UAV0/rrt/map_alignment /UAV0/rrt/map_odom /UAV0/rrt/map_pos_cmd /rosout_agg
+rosbag record -o "$HOME/flight_bags/rrt3d_diag" /UAV0/mavros/timesync_status /UAV0/mavros/time_reference /UAV0/rrt/map_alignment /UAV0/rrt/map_odom /UAV0/rrt/map_pos_cmd /mpc_controller_node/mpc/force /mpc_controller_node/mpc/force_applied
 
 5. 终端 4 ｜ 检查当前飞控并匹配保存地图。先看状态，确认 connected=True、armed=False。
 
@@ -75,9 +75,12 @@ source ~/match_ws/shfiles/configure_dual_uav_ros_network.sh
 configure_dual_uav_ros_network uav0
 rosparam get /rrt_minco_adapter/planner
 rosparam get /rrt_saved_map/map_file
+rosparam get /mpc_controller_node/takeoff/preserve_transition_z
+rosparam get /mpc_controller_node/force_estimator/max_applied_force_rate_z
 rosnode list
 rostopic echo -n 1 /UAV0/mavros/state
 
+   后两个参数应分别为 true 和 1.0。若缺失或不符，先在地面核对构建与启动入口。
    规划器应为 rrt3d，地图路径应与终端 1 一致。若提示无法连接 master，先检查终端 1、
    IP 和 ROS_MASTER_URI。不要另启动第二套 MAVROS 或 FAST-LIO。
    确认 /rrt_saved_map、/rrt_minco_adapter、/rrt_point_to_point_mission、
@@ -137,7 +140,10 @@ C1. 完成 B 和无障碍短程跟踪验证。重新执行 B1～B3，保持 CH8 
     规划器以静止起点求解，程序不会等待高度或速度稳定。飞手确认实际高度约 0.5 m、
     速度接近零且整条航线清空后，才考虑下一步。不要在上升途中授权。
 C2. CH8 从低位拨到高位，授权一次完整任务。求解成功立即跟踪，没有二次确认。
-    规划起点取触发时地图系实测 XYZ，目标 (4, 4, 0.5) m。地图系 Z 范围 0.4～1.2 m，
+    CH8 低转高或经过中位时延续上周期的 Z 参考。提前切换会保留爬升途中的参考值。
+    首条三维轨迹用实测 XY，将 MPC 本地参考 Z 加上配准平移量 Z 后在地图系规划。
+    若参考缺失、非有限、时间戳超前或超过 1 秒，或缺少配准偏移，回退到实测地图 Z。
+    目标 (4, 4, 0.5) m。地图系 Z 范围 0.4～1.2 m，
     总速度上限 0.2 m/s，垂直速度上限 0.15 m/s。地图系 Z 不等于实际离地高度。
 C3. 助手观察终端 4 和 RViz 的 /UAV0/rrt/path。正常任务状态依次为
     WAIT_START → PLANNING → FLYING → LAND_REQUESTED → LANDING → DONE。
@@ -168,6 +174,16 @@ ls -lht ~/flight_bags | head -15
    主包为 rrt_flight_*.bag，诊断包为 rrt3d_diag_*.bag，核对本轮时间及大小。
    若还有 .bag.active，先确认写盘进程是否结束，不要直接删除。对本轮各文件执行
    rosbag info 文件路径，检查时长和话题。记录飞行时间、异常时刻及对应的 PX4 ULog。
+
+E ｜ 落地后复核 CH8 切换前后各 2 秒
+   以 /UAV0/mavros/rc/in 的 channels[7] 进入高位为零时刻，同时查首条 /UAV0/planning/pos_cmd。
+   对比 /mpc_controller_node/mpc/reference_trajectory 首个姿态的位置 Z 和本地首条指令 Z。
+   若切换前参考已到 0.500 m、实测 0.473 m，预期参考保持约 0.500 m，首条指令也约 0.500 m。
+   地图指令 /UAV0/rrt/map_pos_cmd 与本地指令有配准偏移，不可直接比较两者的高度。
+   对照 /mpc_controller_node/mpc/force 与 /mpc_controller_node/mpc/force_applied 的 linear.z。
+   补偿有效期间 Z 变化率上限 1.0 N/s，100 Hz 时每周期约 0.01 N。降落或估计无效时仍可直接清零。
+   结合 /UAV0/fast_lio/Odom_high_freq 的 Z、垂直速度和 /UAV0/mavros/setpoint_raw/attitude 的 thrust
+   判断机体是否下沉。若再次明显下沉，暂停航线测试并保留两份录包和 ULog。模拟验证未覆盖真实动力响应。
 
 参考：PX4 地面测试 https://docs.px4.io/main/en/config/actuators
 PX4 OFFBOARD 失联行为 https://docs.px4.io/main/en/flight_modes/offboard

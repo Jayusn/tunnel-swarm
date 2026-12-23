@@ -1,27 +1,47 @@
-RRT3D ｜ 按 1 → 2 → 3 开三个终端，前两个保持运行
-本轮先关 TUN、拆桨、保持未解锁，不切 OFFBOARD。时间倒退和高度突变还没排除。
+UAV0 ｜ RRT3D 静态地图实飞速查 ｜ 4b2dc3f8
+起点附近 (0, 0)，目标 (4, 4, 0.5) m。仅避让已记录体素，无动态重规划。
+先关 TUN，放回建图原点及原朝向。未解锁、非 OFFBOARD、CH8 低、CH10 低。
+新版只做过隔离测试。先完成详细版的地面核验、悬停和短程验证，再执行完整航线。
+校时、定位、电池读数或遥控接管有疑问时不解锁。各段分开执行。
 
-终端 1 ｜ 启动，等 RViz 和各节点就绪
+终端 1 ｜ 启动一次，看到“链路已启动”后保持运行
 bash ~/match_ws/shfiles/start_rrt_flight_all.sh rrt3d "$HOME/rrt_maps/site.json"
 
-终端 2 ｜ 录包，看到 Recording to 再继续
+终端 2 ｜ 主录包，检查磁盘，看到 Recording to 后保持运行
 bash ~/match_ws/shfiles/record_rrt_flight.sh
 
-终端 3 ｜ 配置环境、检查飞控
+终端 3 ｜ ① 检查配置和飞控
 source ~/match_ws/devel/setup.bash
 source ~/match_ws/shfiles/configure_dual_uav_ros_network.sh
 configure_dual_uav_ros_network uav0
+rosparam get /rrt_minco_adapter/planner
+rosparam get /rrt_saved_map/map_file
+rosparam get /mpc_controller_node/takeoff/preserve_transition_z
+rosparam get /mpc_controller_node/force_estimator/max_applied_force_rate_z
 rostopic echo -n 1 /UAV0/mavros/state
 
-确认 connected: True、armed: False 后，在终端 3 匹配地图
+应依次为 rrt3d、保存地图路径、true、1.0。确认 connected: True、armed: False。
+
+终端 3 ｜ ② 机体静止，每次启动只匹配一次
 rosservice call /UAV0/rrt/freeze_map "{}"
 
-确认 success: True 后，在终端 3 检查定位和任务状态
+看到 success: True 后再执行
 rostopic echo -n 1 /UAV0/rrt/map_odom/pose/pose
 rostopic echo -n 1 /UAV0/rrt/mission_status
 
-预期在起点附近、状态 WAIT_START。核对 RViz 地图重合后，在终端 3 录校时数据 10～15 分钟
-rosbag record -o "$HOME/flight_bags/rrt3d_diag" /UAV0/mavros/timesync_status /UAV0/mavros/time_reference /UAV0/rrt/map_alignment /UAV0/rrt/map_odom /UAV0/rrt/map_pos_cmd /rosout_agg
+应在原点附近、状态 WAIT_START。核对 RViz 实时配准点云与地图重合。此时还没有航线。
 
-结束 ｜ 确认在地面且未解锁，终端 3、2 依次 Ctrl+C，等保存完成后再停终端 1。
-放飞条件、悬停、航线和接管见同目录《RRT三维静态地图实机测试流程（详细版）.txt》。
+终端 3 ｜ ③ 诊断录包，看到 Recording to 后保持运行
+rosbag record -o "$HOME/flight_bags/rrt3d_diag" /UAV0/mavros/timesync_status /UAV0/mavros/time_reference /UAV0/rrt/map_alignment /UAV0/rrt/map_odom /UAV0/rrt/map_pos_cmd /mpc_controller_node/mpc/force /mpc_controller_node/mpc/force_applied
+
+遥控器 ｜ 飞手目视，助手观察终端 1 和 RViz
+1. 确认起降区和航线清空，CH8 低、CH10 低。按已验证的遥控映射解锁并切 OFFBOARD，可能立即起飞。
+2. 保持 CH8 低，确认实际高度约 0.5 m、速度接近零、距起点水平 ≤0.5 m。只测悬停就不要拨高。
+3. 完整航线才拨 CH8 高。程序不等高度或速度达标，规划成功立即飞行，无二次确认。
+4. 到点满足误差和速度条件后自动慢降，参考 0.2 m/s，随后 PX4 收尾。确认落地、电机停转且已上锁。
+
+异常 ｜ 明显下坠、定位跳变或偏航线时按已验证的独立遥控方案接管。空中不要 Ctrl+C。
+控制链正常且下方清空时，CH10 低转高可请求 MPC 降落并取消任务。必须目视确认响应。
+
+结束 ｜ 落地上锁后终端 3、2 依次 Ctrl+C，等两份录包保存完成，再停终端 1。
+录包在 ~/flight_bags/。对照同目录详细版 E 段检查高度参考、实际高度、推力及外力补偿。
