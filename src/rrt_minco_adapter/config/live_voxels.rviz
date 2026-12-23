@@ -27,17 +27,35 @@ Visualization Manager:
       Marker Topic: /UAV0/rrt/voxel_map
       Queue Size: 1
       Value: false
-    - Class: rviz/Odometry
-      Name: UAV pose in saved map
+    - Class: rviz/PointCloud2
+      Name: Recent returns (3 s, gray)
       Enabled: true
-      Topic: /UAV0/rrt/map_odom
-      Keep: 1
-      Shape:
-        Value: Arrow
-        Shaft Length: 0.3
-        Head Length: 0.12
-      Covariance:
-        Value: false
+      Value: true
+      Topic: /UAV0/rrt/recent_voxels
+      Queue Size: 1
+      Style: Boxes
+      Size (m): 0.086
+      Decay Time: 0
+      Position Transformer: XYZ
+      Color Transformer: FlatColor
+      Color: 125; 140; 155
+      Alpha: 0.45
+    - Class: rviz/Marker
+      Name: UAV model
+      Enabled: true
+      Marker Topic: /rrt_live_uav/robot
+      Queue Size: 1
+      Value: true
+    - Class: rviz/Path
+      Name: Actual flight (green)
+      Enabled: true
+      Topic: /rrt_live_uav/path
+      Color: 0; 175; 40
+      Alpha: 1
+      Line Style: Billboards
+      Line Width: 0.045
+      Buffer Length: 1
+      Pose Style: None
       Value: true
     - Class: rviz/Grid
       Name: Ground reference grid
@@ -49,13 +67,13 @@ Visualization Manager:
       Reference Frame: <Fixed Frame>
       Value: true
     - Class: rviz/Path
-      Name: RRT static plan
+      Name: RRT static plan (red)
       Enabled: true
       Topic: /UAV0/rrt/path
       Color: 255; 40; 40
       Alpha: 1
       Line Style: Billboards
-      Line Width: 0.055
+      Line Width: 0.075
       Buffer Length: 1
       Pose Style: None
       Value: true

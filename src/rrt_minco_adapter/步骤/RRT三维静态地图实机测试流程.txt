@@ -33,7 +33,8 @@ rostopic echo -n 1 /UAV0/rrt/map_odom/pose/pose
 rostopic echo -n 1 /UAV0/rrt/mission_status
 
 应在原点附近、状态 WAIT_START。勾选 Static planning map 核对与实时栅格重合，核对后取消勾选。
-Live lidar voxels 仅显示最近 0.6 秒回波，空白不等于安全，实时层不参与避障。
+彩色为最近 0.6 秒回波，灰色为历史快照（保留 3 秒，可取消 Recent returns）。
+黑色机模跟随定位，红线为规划，绿线为实测航迹。空白不等于安全，实时层不参与避障。
 
 终端 3 ｜ ③ 诊断录包，看到 Recording to 后保持运行
 rosbag record -o "$HOME/flight_bags/rrt3d_diag" /UAV0/mavros/timesync_status /UAV0/mavros/time_reference /UAV0/rrt/map_alignment /UAV0/rrt/map_odom /UAV0/rrt/map_pos_cmd /mpc_controller_node/mpc/force /mpc_controller_node/mpc/force_applied

@@ -4,6 +4,16 @@
   <node pkg="rrt_minco_adapter" type="live_voxels.py" name="rrt_live_voxels" output="screen">
     <param name="saved_map" value="$(arg saved_map)"/>
   </node>
+  <!-- 与原实验复用相同机型，机头跟随实测姿态。 -->
+  <node pkg="odom_visualization" type="odom_visualization" name="rrt_live_uav" output="screen">
+    <param name="frame_id" value="$(arg frame)"/>
+    <param name="robot_scale" value="0.35"/>
+    <param name="rotate_yaw_deg" value="90.0"/>
+    <param name="color/r" value="0.08"/>
+    <param name="color/g" value="0.08"/>
+    <param name="color/b" value="0.08"/>
+    <remap from="~odom" to="$(eval '/UAV0/rrt/map_odom' if arg('saved_map') else '/UAV0/fast_lio/Odometry')"/>
+  </node>
   <node pkg="rviz" type="rviz" name="rrt_grid_rviz"
         args="-d $(find rrt_minco_adapter)/config/live_voxels.rviz -f $(arg frame)"/>
 </launch>
