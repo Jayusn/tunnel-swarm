@@ -45,13 +45,37 @@ source "${SCRIPT_DIR}/configure_dual_uav_ros_network.sh"
 configure_dual_uav_ros_network uav0
 children=()
 cleanup() {
-  trap - EXIT INT TERM
-  for pid in "${children[@]}"; do kill -INT -- "-$pid" 2>/dev/null || true; done
+  # 重复 Ctrl+C 不应打断回收，尤其是 roslaunch 仍在等待节点退出时。
+  trap '' INT TERM HUP
+  trap - EXIT
+  local pid i
+  local -a pending=()
+  for pid in "${children[@]}"; do
+    kill -INT -- "-$pid" 2>/dev/null || kill -TERM "$pid" 2>/dev/null || true
+  done
+  # 后台命令可能继承忽略 SIGINT 的设置。只处理本轮创建的独立进程组。
+  for ((i=0; i<60; i++)); do
+    pending=()
+    for pid in "${children[@]}"; do
+      if kill -0 -- "-$pid" 2>/dev/null; then pending+=("$pid"); fi
+    done
+    if ((${#pending[@]} == 0)); then break; fi
+    if ((i == 0)); then echo '[退出] 正在等待本轮节点关闭…' || true; fi
+    if ((i == 30)); then
+      for pid in "${pending[@]}"; do kill -TERM -- "-$pid" 2>/dev/null || true; done
+    fi
+    sleep .2
+  done
+  if ((${#pending[@]})); then
+    echo "[退出] 仍有进程组未结束：${pending[*]}，请先检查，不要重复启动。" >&2
+    return 1
+  fi
   wait || true
 }
 trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
+trap 'exit 129' HUP
 start() {
   echo "[启动] $*"
   setsid "$@" &
@@ -59,7 +83,7 @@ start() {
 }
 wait_topic() {
   echo "[等待数据] $1"
-  if ! timeout 60 rostopic echo -n 1 "$1" >/dev/null; then
+  if ! timeout --foreground 60 rostopic echo -n 1 "$1" >/dev/null; then
     echo "等待话题超时：$1；未继续启动后续节点。" >&2
     exit 1
   fi
