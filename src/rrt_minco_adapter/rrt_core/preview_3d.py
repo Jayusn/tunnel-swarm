@@ -11,7 +11,7 @@ from trajectory_backend import build_trajectory
 class VoxelScene:
     vertical_limit = .15
 
-    def __init__(self, data, z_max=1.2, padding=0.):
+    def __init__(self, data, z_max=1.5, padding=0.):
         meta = data['scene']
         self.points = np.asarray(data['voxels'], dtype=float)
         resolution = float(meta['resolution'])
@@ -27,6 +27,11 @@ class VoxelScene:
         xy = math.hypot(.37, .37)/2 + .10
         vertical = .25/2 + .10
         self.half = np.array([xy, xy, vertical]) + resolution/2 + padding
+        # Both saved-map Z and the local PositionCommand Z must respect the cap.
+        shift = float(meta.get('local_to_map_z', 0.))
+        if not math.isfinite(shift):
+            raise ValueError('Invalid local-to-map altitude offset')
+        z_max += min(0., shift)
         self.bounds = (*meta['bounds'], .4, min(z_max, 2.-vertical))
         self.low, self.high = np.array(self.bounds).reshape(3, 2).T
         if not np.isfinite(self.bounds).all() or np.any(self.low >= self.high):
@@ -135,7 +140,95 @@ class VoxelScene:
         return self.certified(np.array(left), depth+1) and self.certified(np.array(right[::-1]), depth+1)
 
 
-def plan_trajectory(data, z_max=1.2, seed=7, start=(0., 0., .5),
+def channel_sampler(search, start, goal, side):
+    """Bias samples along an arch above or on either side of the direct chord."""
+    a, b = np.asarray(start), np.asarray(goal)
+    delta = b-a
+    span = np.linalg.norm(delta[:2])
+    normal = np.array([-delta[1], delta[0], 0.])/max(span, 1.e-9)
+    # Use only nearby columns, ignoring unrelated walls and high ceilings.
+    low, high = np.minimum(a, b), np.maximum(a, b)
+    high[2] = search.high[2]
+    pts = search.nearby(low, high)
+    width = np.abs(normal) @ search.half
+    lateral = (pts-a) @ normal
+    mask = (abs(lateral) <= width) & (pts[:, 2]+search.half[2] >= low[2])
+    top = min(search.high[2]-.02, max(pts[mask, 2], default=low[2])+search.half[2]+.10)
+    offset = width + max(side*lateral[mask], default=0.) + .18
+
+    def sample(rng):
+        t = rng.random()
+        point = a+t*delta
+        ramp = min(1., 4*t, 4*(1-t))
+        if side:
+            point += normal*(side*offset*ramp)
+        else:
+            point[2] += ramp*(top-point[2])
+        return tuple(min(h, max(l, rng.gauss(x, sigma)))
+                     for x, sigma, l, h in zip(point, (.18,.18,.12), search.low, search.high))
+    return sample
+
+
+def quality(trajectory, scene):
+    """Rank certified MINCO curves. Clearance is sampled, never a collision test."""
+    points = np.asarray(trajectory.points)
+    edges = np.diff(points, axis=0)
+    ds = np.linalg.norm(edges, axis=1)
+    moving = ds > 1.e-7
+    tangent = edges[moving]/ds[moving, None]
+    # Integrated absolute curvature (rad), independent of flight speed.
+    turn = np.arccos(np.clip((tangent[1:]*tangent[:-1]).sum(axis=1), -1., 1.)).sum()
+    # Extra distance to inflated occupied boxes, saturated at 20 cm.
+    gap = .20
+    radius = np.linalg.norm(scene.half)+gap
+    for p in points:
+        ids = scene.tree.query_ball_point(p, radius)
+        near = scene.points[ids]
+        if scene.extra is not None:
+            near = np.vstack((near, scene.extra))
+        if len(near):
+            distances = np.linalg.norm(np.maximum(abs(near-p)-scene.half, 0.), axis=1)
+            gap = min(gap, distances.min())
+    # Metre-equivalent costs: distance, time at 0.2 m/s, bending and proximity.
+    score = ds.sum() + .05*trajectory.total_time + .15*turn + 2*(.20-gap)
+    return dict(score=float(score), length_m=float(ds.sum()), duration_s=float(trajectory.total_time),
+                turn_rad=float(turn), extra_gap_capped_m=float(gap))
+
+
+def guided_plan(scene, search, start, goal, seed, fit):
+    for point in (start, goal):
+        if not search.free(point, point):
+            raise ValueError('Start/goal in obstacle clearance or outside scene')
+    if search.free(start, goal):
+        return fit([start, goal], {})
+    candidates = []
+    failures = []
+    for i, name in enumerate(('above', 'left', 'right', 'global')):
+        global_search = name == 'global'
+        if global_search and candidates and min(m['length_m'] for m, _ in candidates) <= 1.3*math.dist(start, goal):
+            break
+        sampler = None if global_search else channel_sampler(search, start, goal, (0, 1, -1)[i])
+        try:
+            route, stats = plan(search, start, goal, seed=seed if global_search else seed+i,
+                                iterations=6000, guide_sample=sampler,
+                                line_bias=0. if global_search else .55,
+                                timeout=8. if global_search else .45,
+                                optimization_time=.35 if global_search else .06)
+            trajectory = fit(route, stats)
+        except (RuntimeError, ValueError, np.linalg.LinAlgError) as error:
+            failures.append(f'{name}: {error}')
+            continue
+        metrics = quality(trajectory, scene)
+        candidates.append((dict(metrics, bias=name), trajectory))
+    if not candidates:
+        raise RuntimeError('; '.join(failures))
+    selected, best = min(candidates, key=lambda pair: pair[0]['score'])
+    best.selection = dict(selected=selected['bias'], candidates=[m for m, _ in candidates],
+                          failures=failures)
+    return best
+
+
+def plan_trajectory(data, z_max=1.5, seed=7, start=(0., 0., .5),
                     online=False, initial_va=None, dynamic=False, scene=None, goal=(4., 4., .5)):
     if scene is None:
         scene = VoxelScene(data, z_max)
@@ -152,6 +245,9 @@ def plan_trajectory(data, z_max=1.2, seed=7, start=(0., 0., .5),
             guide.rejoin = dict(method='rrt_minco', rrt_seed=stats['seed'],
                                 rrt_nodes=stats['nodes'], rrt_route=np.asarray(route).tolist())
         return guide
+
+    if not online:
+        return guided_plan(scene, search, start, goal, seed, fit)
 
     if online and dynamic:
         # Reuse the original bidirectional RRT* sampler in two local domains.
@@ -187,7 +283,7 @@ def plan_trajectory(data, z_max=1.2, seed=7, start=(0., 0., .5),
     return fit(route, stats)
 
 
-def solve(data, z_max=1.2, seed=7):
+def solve(data, z_max=1.5, seed=7):
     trajectory = plan_trajectory(data, z_max, seed)
     times = np.linspace(0., trajectory.total_time, math.ceil(trajectory.total_time/.05)+1)
     return np.array([trajectory.sample(t)[0] for t in times]), trajectory.total_time

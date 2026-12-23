@@ -121,7 +121,7 @@ class OnlineTests(unittest.TestCase):
             self.assertIs(best, curves[1])
             self.assertEqual(search.call_count, 2)
             for call in search.call_args_list:
-                self.assertEqual(call.kwargs['sample_bounds'][4:], (.4, 1.2))
+                self.assertEqual(call.kwargs['sample_bounds'][4:], (.4, 1.5))
                 self.assertEqual(call.args[0].bounds[:4], (-2,6,-2,6))
         with patch('preview_3d.plan', side_effect=[RuntimeError('blocked')]*4+[([], dict(seed=7, nodes=2))]) as search, \
                 patch('preview_3d.build_trajectory', return_value=curves[0]):

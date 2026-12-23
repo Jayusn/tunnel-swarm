@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Real RRT/node chain with simulated command-following odometry and MAVROS services."""
 import argparse
+import numpy as np
 from copy import deepcopy
 import json
 import os
@@ -184,15 +185,18 @@ def main():
                     returns.append((4., 4., .5))
                     wait_for(lambda: any(e.startswith('BLOCKED') for e in events))
                     return
+                # A fixed 0.8 m box can already be below the new overflight.
+                # Extend the synthetic obstruction through the actual path.
+                layers = max(8, int(np.ceil(p.z*10)))
                 returns.extend([(p.x+x, p.y+y, z/10+.05) for x in (-.05,.05)
-                                for y in (-.05,.05) for z in range(8)])
+                                for y in (-.05,.05) for z in range(layers)])
                 wait_for(lambda: (len(routes)>1 and len(trajectories)>1 and
                                   any(e.startswith('READY trajectory=2') for e in events))
                          or any(e.startswith('BLOCKED') for e in events))
                 print('Stationary events:', events, flush=True)
                 assert len(trajectories)==2 and trajectories[1]['trajectory_id']==2, events
                 assert min(((q.pose.position.x-p.x)**2+(q.pose.position.y-p.y)**2)**.5
-                           for q in routes[-1].poses if q.pose.position.z < .95) > .35
+                           for q in routes[-1].poses if q.pose.position.z < layers/10+.15) > .35
         time.sleep(2.2)
         if preview:
             rospy.wait_for_service('/UAV0/rrt/preview', timeout=10)
@@ -243,7 +247,6 @@ def main():
         result = trajectories[-1]
         assert result['order'] == (7 if args.planner=='super' else 5), result
         if xyz:
-            import numpy as np
             expected_z = .46 if args.mpc_ch10 else .5
             np.testing.assert_allclose(result['start'], [.01, .01, expected_z], atol=.01)
             if use_mpc:
@@ -302,7 +305,7 @@ def main():
         if xyz:
             assert all(m.header.frame_id == 'UAV0/camera_init' for m in commands)
             z = np.array([m.position.z for m in commands])
-            assert np.ptp(z) > .001 and z.min() >= .39 and z.max() <= 1.21
+            assert np.ptp(z) > .001 and z.min() >= .39 and z.max() <= 1.500001
             assert abs(z[-1]-.5) < .01
             for field in ('velocity', 'acceleration', 'jerk'):
                 assert any(abs(getattr(m, field).z) > 1e-5 for m in commands)

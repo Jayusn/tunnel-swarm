@@ -10,6 +10,37 @@ from trajectory_backend import build_trajectory
 
 
 class PreviewTests(unittest.TestCase):
+    def test_guided_overflight_with_local_cap(self):
+        from preview_3d import plan_trajectory
+        data = dict(scene=dict(bounds=[-1,5,-1,5], resolution=.1, local_to_map_z=-.06),
+                    voxels=[[2., y, z] for y in np.arange(-1,5.1,.1)
+                            for z in np.arange(.15,1.1,.1)])
+        scene = VoxelScene(data)
+        self.assertAlmostEqual(scene.high[2], 1.44)
+        tr = plan_trajectory(data)
+        pts = np.asarray(tr.points)
+        self.assertGreater(pts[abs(pts[:,0]-2.) < .4,2].min(), 1.325)
+        self.assertLessEqual(pts[:,2].max()+.06, 1.5)
+        choices = tr.selection['candidates']
+        self.assertEqual(min(choices, key=lambda m: m['score'])['bias'], tr.selection['selected'])
+        self.assertEqual(len(choices)+len(tr.selection['failures']), 3)
+        data['scene']['local_to_map_z'] = .06
+        self.assertEqual(VoxelScene(data).high[2], 1.5)
+
+    def test_quality_penalizes_turn_time_length_and_close_passes(self):
+        from types import SimpleNamespace
+        from preview_3d import quality
+        scene = VoxelScene(dict(scene=dict(bounds=[-1,5,-1,5], resolution=.1),
+                                voxels=[[1.,.45,.5]]))
+        def metrics(y, duration=10., end=2.):
+            return quality(SimpleNamespace(points=[[0.,0.,.5],[1.,y,.5],[end,0.,.5]],
+                                           total_time=duration), scene)
+        straight = metrics(0.)
+        self.assertGreater(metrics(0.,11.)['score'], straight['score'])
+        self.assertGreater(metrics(0.,end=3.)['score'], straight['score'])
+        self.assertGreater(metrics(-.3)['turn_rad'], straight['turn_rad'])
+        self.assertGreater(metrics(-.3)['extra_gap_capped_m'], straight['extra_gap_capped_m'])
+
     def test_over_wall_and_under_beam(self):
         # Barrier spans the workspace. Only the vertical opening is passable.
         data = dict(scene=dict(bounds=[-1,5,-1,5], resolution=.1),

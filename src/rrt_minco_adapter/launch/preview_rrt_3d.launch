@@ -1,6 +1,6 @@
 <launch>
   <arg name="map_file" default="$(env HOME)/rrt_maps/site.json"/>
-  <arg name="z_max" default="1.2"/>
+  <arg name="z_max" default="1.5"/>
   <arg name="seed" default="7"/>
   <arg name="rviz" default="true"/>
   <node pkg="rrt_minco_adapter" type="preview_rrt_3d.py" name="rrt_3d_preview" output="screen">

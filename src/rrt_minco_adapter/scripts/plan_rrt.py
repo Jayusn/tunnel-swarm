@@ -40,6 +40,8 @@ def solve_3d(scene, start, goal):
     physical = trajectory.coefficients / (dt[:, None, None]**np.arange(6)[None, :, None])
     result = dict(dimensions=3, order=5, duration=dt.tolist(), start=list(start),
                   goal=list(goal), total_wall_s=time.monotonic()-began)
+    if hasattr(trajectory, 'selection'):
+        result['selection'] = trajectory.selection
     for axis, coefficients in zip('xyz', physical.transpose(2, 0, 1)):
         result['coef_'+axis] = coefficients[:, ::-1].ravel().tolist()
     return trajectory, result
