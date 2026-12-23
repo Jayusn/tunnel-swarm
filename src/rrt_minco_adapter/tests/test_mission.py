@@ -33,6 +33,7 @@ class MissionTests(unittest.TestCase):
         m.odom = Odometry()
         m.odom.header.frame_id = m.frame
         m.odom.pose.pose.position.x, m.odom.pose.pose.position.y, m.odom.pose.pose.position.z = m.start
+        m.online_static = m.paused = False
         m.require_mpc_rc = False
         m.map_ready, m.phase, m.stable_since = True, 'WAIT_START', None
         m.request_id, m.trajectory_end, m.extended = None, None, None

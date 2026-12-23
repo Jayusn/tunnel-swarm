@@ -1,9 +1,12 @@
 <launch>
+  <arg name="online_static" default="false"/>
+  <arg name="preview_only" default="false"/>
   <arg name="planner" default="rrt"/>
   <arg name="map_file" default=""/>
   <arg name="frame_id" default="$(eval 'UAV0/saved_map' if arg('map_file') else 'UAV0/camera_init')"/>
   <arg name="odom_topic" default="$(eval '/UAV0/rrt/map_odom' if arg('map_file') else '/UAV0/fast_lio/Odom_high_freq')"/>
   <node if="$(eval bool(arg('map_file')))" pkg="rrt_minco_adapter" type="saved_map_node.py" name="rrt_saved_map" output="screen">
+    <param name="preview_only" value="$(arg preview_only)"/>
     <param name="map_file" value="$(arg map_file)"/>
     <param name="include_voxels" value="$(eval arg('planner') == 'rrt3d')"/>
   </node>
@@ -12,6 +15,8 @@
   <arg name="goal_hover_seconds" default="0.0"/>
   <arg name="command_topic" default="$(eval '/UAV0/rrt/map_pos_cmd' if arg('map_file') else '/UAV0/planning/pos_cmd')"/>
   <include file="$(find rrt_minco_adapter)/launch/real_cloud.launch">
+    <arg name="online_static" value="$(arg online_static)"/>
+    <arg name="preview_only" value="$(arg preview_only)"/>
     <arg name="planner" value="$(arg planner)"/>
     <arg name="start_mapper" value="$(eval not bool(arg('map_file')))"/>
     <arg name="frame_id" value="$(arg frame_id)"/>
@@ -19,8 +24,9 @@
     <arg name="goal_topic" value="/UAV0/rrt/mission_goal"/>
     <arg name="command_topic" value="$(arg command_topic)"/>
   </include>
-  <node pkg="rrt_minco_adapter" type="point_to_point_mission.py"
+  <node unless="$(arg preview_only)" pkg="rrt_minco_adapter" type="point_to_point_mission.py"
         name="rrt_point_to_point_mission" output="screen">
+    <param name="online_static" value="$(arg online_static)"/>
     <rosparam param="start">[0.0, 0.0, 0.5]</rosparam>
     <rosparam param="goal">[4.0, 4.0, 0.5]</rosparam>
     <param name="require_mpc_rc" value="$(arg require_mpc_rc)"/>

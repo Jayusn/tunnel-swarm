@@ -1,0 +1,202 @@
+"""Stationary returns in the registered frame, shared by preview and execution."""
+from collections import deque
+import numpy as np
+from online_sim import braking_progress, interval_free
+from preview_3d import VoxelScene
+
+
+class StaticWatch:
+    def __init__(self, scene):
+        self.base = scene
+        self.grid = VoxelScene(dict(scene=scene, voxels=scene['voxels']))
+        self.frames = deque(maxlen=3)
+        self.last = None
+        self.added = set()
+        self.known = set(map(tuple, np.floor(self.grid.points / self.grid.resolution).astype(int)))
+
+    def observe(self, points, stamp):
+        if self.last is not None and stamp <= self.last:
+            return False
+        xyz = np.asarray(points, float).reshape(-1, 3)
+        xyz = xyz[np.isfinite(xyz).all(axis=1)]
+        if not len(xyz):
+            return False
+        if self.last is not None and stamp-self.last > .5:
+            self.frames.clear()
+        self.last = stamp
+        g = self.grid
+        inside = ((xyz >= g.low-g.half-g.resolution) &
+                  (xyz <= g.high+g.half+g.resolution)).all(axis=1)
+        cells = set(map(tuple, np.floor(xyz[inside]/g.resolution).astype(int))) - self.known
+        self.frames.append(cells)
+        if len(self.frames) < 2:
+            return False
+        hits = cells & set.union(*list(self.frames)[:-1])
+        new = hits - self.added
+        self.added.update(new)
+        return bool(new)
+
+    def snapshot(self):
+        # Never clear the saved map or forget confirmed hits behind an occlusion.
+        extra = (np.asarray(sorted(self.added)).reshape(-1, 3)+.5)*self.grid.resolution
+        return dict(self.base, voxels=self.base['voxels']+extra.tolist())
+
+
+def certified(scene, traj, begin=0., end=None):
+    grid = VoxelScene(dict(scene=scene, voxels=scene['voxels']))
+    end = traj.total_time if end is None else min(end, traj.total_time)
+    return (grid.free(traj.derivative(begin), traj.derivative(begin)) and
+            interval_free(traj, grid, begin, end))
+
+
+def brake_sample(traj, begin, seconds, duration):
+    """Time-scale the certified curve, including chain rule for v, a and jerk."""
+    u = min(1., max(0., seconds/duration))
+    t = min(traj.total_time, begin+braking_progress(u*duration, duration))
+    p, v = traj.sample(t)
+    v = np.asarray(v)
+    if u >= 1. or t >= traj.total_time:
+        return p, np.zeros(3), np.zeros(3), np.zeros(3)
+    a = traj.derivative(t, 2)
+    r = 1-3*u**2+2*u**3
+    dr = 6*u*(u-1)/duration
+    ddr = (12*u-6)/duration**2
+    return p, v*r, a*r*r+v*dr, traj.derivative(t, 3)*r**3+3*a*r*dr+v*ddr
+
+
+class Monitor:
+    """One mission. Only the 50 Hz command timer advances the braking clock."""
+    def __init__(self, node, preview):
+        import rospy
+        from sensor_msgs.msg import PointCloud2
+        from std_msgs.msg import String
+        from std_srvs.srv import Trigger
+        self.node = node
+        self.preview = preview
+        self.watch = self.scene = self.brake = self.job = None
+        self.blocked = False
+        self.hold = None
+        self.events = rospy.Publisher('/UAV0/rrt/replan_status', String, queue_size=10, latch=True)
+        self.sub = rospy.Subscriber('/UAV0/rrt/aligned_cloud', PointCloud2, self.cloud,
+                                    queue_size=1, buff_size=4194304)
+        if preview:
+            self.service = rospy.Service('/UAV0/rrt/preview', Trigger, self.start_preview)
+
+    def report(self, text):
+        import rospy
+        rospy.logwarn('[RRT3D] %s', text)
+        self.events.publish(text)
+
+    def ready(self, now):
+        return (self.scene is not None and len(self.watch.frames) >= 2 and self.watch.last is not None
+                and 0 <= now.to_sec()-self.watch.last <= .5)
+
+    def start_preview(self, _):
+        import rospy
+        from geometry_msgs.msg import PoseStamped
+        from std_srvs.srv import TriggerResponse
+        n = self.node
+        with n.lock:
+            if not self.ready(rospy.Time.now()) or n.odom is None:
+                return TriggerResponse(False, 'Need alignment, odometry and fresh scans')
+            if n.busy or n.active or n.stopped or self.blocked:
+                return TriggerResponse(False, 'Already started or cancelled')
+        goal = PoseStamped()
+        goal.header.stamp, goal.header.frame_id = rospy.Time.now(), n.frame
+        goal.pose.position.x, goal.pose.position.y, goal.pose.position.z = 4., 4., .5
+        n.on_goal(goal)
+        return TriggerResponse(True, 'Check /UAV0/rrt/replan_status and RViz')
+
+    def cloud(self, msg):
+        import rospy
+        from sensor_msgs.point_cloud2 import read_points
+        n = self.node
+        if msg.header.frame_id != n.frame or not 0 <= (rospy.Time.now()-msg.header.stamp).to_sec() <= .5:
+            return
+        if n.scene is None or n.stopped:
+            return
+        if self.watch is None:
+            self.watch = StaticWatch(n.scene)
+        changed = self.watch.observe(list(read_points(msg, ('x','y','z'), skip_nans=True)),
+                                     msg.header.stamp.to_sec())
+        if len(self.watch.frames) < 2 or (not changed and self.scene is not None):
+            return
+        scene = self.watch.snapshot()
+        with n.lock:
+            self.scene = scene
+            active, braking = n.active, self.brake
+        if active is None or self.blocked:
+            return
+        tr, start = active[:2]
+        begin = 0. if self.preview else min(tr.total_time, max(0., (rospy.Time.now()-start).to_sec()))
+        if braking:
+            b, duration = braking
+            end = b+duration/2
+            clear = certified(scene, tr, b, end)
+        else:
+            clear = certified(scene, tr, begin)
+        if clear:
+            return
+        with n.lock:
+            if n.active is not active or n.stopped:
+                return
+            if self.brake:
+                b, duration = self.brake
+                self.hold = brake_sample(tr, b, (rospy.Time.now()-start).to_sec()-b, duration)[0]
+                self.blocked = True
+                self.report('CONFLICT: 制动段受阻，无法保证净空，需人工接管')
+            elif self.preview:
+                self.report('CONFLICT: 地面重规划')
+                n.active = None
+                self.restart(tr.derivative(0))
+            else:
+                self.begin_brake(rospy.Time.now(), '新增障碍')
+
+    def begin_brake(self, now, reason):
+        n = self.node
+        tr, start = n.active[:2]
+        b = min(tr.total_time, max(0., (now-start).to_sec()))
+        # Shortest simulated stop whose conservative acceleration bound fits.
+        duration = next((d for d in (1., 2., 3.) if
+                         tr.acceleration_bound+1.5*tr.velocity_bound/d <= .8), None)
+        self.brake = (b, duration or 3.)
+        if duration is None or not certified(self.scene, tr, b, b+self.brake[1]/2):
+            self.hold = tr.derivative(b)
+            self.blocked = True
+            self.report('CONFLICT: 无法保证制动净空，需人工接管')
+        else:
+            self.report('BRAKING: '+reason)
+
+    def restart(self, position):
+        import threading
+        n = self.node
+        goal, odom, request, yaw = self.job
+        odom.pose.pose.position.x, odom.pose.pose.position.y = map(float, position[:2])
+        n.busy = True
+        self.report('REPLANNING: RRT + MINCO')
+        threading.Thread(target=n.plan, args=(goal, odom, request, yaw, self.scene,
+                                              float(position[2])), daemon=True).start()
+
+    def tick(self, now, elapsed):
+        n = self.node
+        fresh = self.ready(now) and n.odom and 0 <= (now-n.odom.header.stamp).to_sec() <= .5
+        if not fresh and not self.blocked:
+            self.blocked = True
+            if not self.brake:
+                self.begin_brake(now, '点云或定位断流')
+            self.report('BLOCKED: 点云或定位断流，停止跟踪，需人工接管')
+        if self.hold is not None:
+            return self.hold, np.zeros(3), np.zeros(3), np.zeros(3)
+        if not self.brake:
+            return None
+        b, duration = self.brake
+        state = brake_sample(n.active[0], b, elapsed-b, duration)
+        if elapsed-b >= duration and not self.blocked and not n.busy:
+            p, v = n.odom.pose.pose.position, n.odom.twist.twist.linear
+            if (np.linalg.norm(np.array([p.x,p.y,p.z])-state[0]) <= .1
+                    and np.linalg.norm([v.x,v.y,v.z]) <= .1):
+                self.restart(state[0])
+            elif elapsed-b > duration+3.:
+                self.blocked = True
+                self.report('BLOCKED: 未在制动点停稳，需人工接管')
+        return state

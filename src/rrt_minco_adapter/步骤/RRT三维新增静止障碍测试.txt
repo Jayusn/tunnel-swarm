@@ -1,0 +1,45 @@
+UAV0 ｜ 新增静止障碍实验 · 仅限保存地图
+原 rrt3d 仍为静态模式。两个新入口分开运行，每轮从原点附近、原朝向开始。
+场景内人员也会被记录。确认过的新障碍保留至本轮结束，重启清空，不改 site.json。
+
+阶段一 ｜ 地面验证，全程未解锁、非 OFFBOARD，无 MPC、无飞行指令
+终端 1
+bash ~/match_ws/shfiles/start_rrt_flight_all.sh rrt3d_ground "$HOME/rrt_maps/site.json"
+
+终端 2 ｜ 机体静止，确认 connected 为 True，armed 为 False
+source ~/match_ws/devel/setup.bash
+source ~/match_ws/shfiles/configure_dual_uav_ros_network.sh
+configure_dual_uav_ros_network uav0
+rostopic echo -n 1 /UAV0/mavros/state
+rosservice call /UAV0/rrt/freeze_map "{}"
+
+配准成功后核对 RViz 静态地图和实时点云重合。等待约 2 秒，再执行
+rosservice call /UAV0/rrt/preview "{}"
+rostopic echo /UAV0/rrt/replan_status
+
+READY trajectory=1 后查看红线。地面用可见、固定的软箱遮挡红线中段，避开起终点。
+观察 CONFLICT → REPLANNING → READY trajectory=2，核对新红线绕开障碍。
+预览起点为当前 XY、本地虚拟高度 0.5 m，目标为地图 (4,4,0.5) m。
+如果没有第二条路线，检查障碍是否被雷达连续扫到、是否真的与三维路线冲突。
+BLOCKED 表示无有效路线或数据异常。先排查，地面退出后重新开始。
+结束时 Ctrl+C 退出两个终端。不要同时运行地面和实飞入口。
+
+阶段二 ｜ 静止障碍实机实验入口，尚未实飞验证
+上次实飞下沉约 8.4 cm，电压读数异常。地面验证、垂直控制与电压问题未解决前暂停实飞。
+模拟验证采用理想跟踪，无法确认实机刹停距离或跟踪净空。先核实实机跟踪误差和障碍净空。
+场地清空，障碍物在解锁前固定，全程无人进入航线，不在飞行中投放或移动障碍物。
+仅在验证通过后，按《RRT三维静态地图实机测试流程》执行，终端 1 改用
+bash ~/match_ws/shfiles/start_rrt_flight_all.sh rrt3d_online "$HOME/rrt_maps/site.json"
+
+终端 2 主录包、终端 3 配准和诊断录包沿用原步骤，不调用 preview。另开终端观察
+source ~/match_ws/devel/setup.bash
+source ~/match_ws/shfiles/configure_dual_uav_ros_network.sh
+configure_dual_uav_ros_network uav0
+rostopic echo /UAV0/rrt/replan_status
+
+初次规划纳入已确认障碍。飞行中若新观测遮挡剩余路线，预期 BRAKING → REPLANNING → READY。
+若无法确认制动区净空、无路可绕或传感器断流，CONFLICT 或 BLOCKED 需要飞手立即接管。
+停止参考前进不能保证实机瞬间停住。空中不关闭程序。降落及接管沿用已验证的原流程。
+
+局限 ｜ 最近 3 帧中至少 2 帧命中同一体素才确认。无移动预测，不覆盖起降段或盲区。
+只处理已观测体素，不推断整个箱体。灰色历史层及彩色实时回波均为显示层，不能证明净空。

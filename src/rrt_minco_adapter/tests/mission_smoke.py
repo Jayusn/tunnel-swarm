@@ -19,7 +19,11 @@ def main():
     parser.add_argument("--mpc-ch10", action="store_true", help="真实MPC接收RRT参考并验证CH10中断，模拟传感器")
     parser.add_argument("--mpc-land", action="store_true", help="验证到点MPC降落及落地后停发")
     parser.add_argument('--planner', choices=['rrt', 'rrt3d', 'super'], default='rrt')
+    parser.add_argument('--stationary', choices=['preview', 'flight', 'lost', 'blocked'])
     args = parser.parse_args()
+    preview = args.stationary == 'preview'
+    if args.stationary and (args.planner != 'rrt3d' or (preview and (args.mpc_land or args.mpc_ch10))):
+        parser.error('Use --planner rrt3d and no MPC in preview')
     xyz = args.planner == 'rrt3d'
     if xyz:
         map_file = Path.home()/'rrt_maps/site.json'
@@ -146,18 +150,57 @@ def main():
             mpc_cmd_pub = rospy.Publisher('/UAV0/planning/pos_cmd', PositionCommand, queue_size=1)
             subscribers.append(rospy.Subscriber('/UAV0/rrt/test_pos_cmd', PositionCommand,
                                                 lambda m: mpc_cmd_pub.publish(m)))
+        events, routes = [], []
+        if args.stationary:
+            subscribers.extend([
+                rospy.Subscriber('/UAV0/rrt/replan_status', String, lambda m: events.append(m.data)),
+                rospy.Subscriber('/UAV0/rrt/path', RosPath, routes.append)])
         spawn(['rosrun', 'rrt_minco_adapter', 'start_flight.sh',
+               'online_static:='+str(bool(args.stationary)).lower(), 'preview_only:='+str(preview).lower(),
                'map_file:='+str(map_file) if xyz else 'command_topic:=/UAV0/rrt/test_pos_cmd',
                'planner:='+args.planner], 'mission.log')
         rospy.wait_for_service('/UAV0/rrt/freeze_map', timeout=15)
-        wait_for(lambda: cloud_pub.get_num_connections() > 0 and 'WAIT_START' in phases)
+        wait_for(lambda: cloud_pub.get_num_connections() > 0 and (preview or 'WAIT_START' in phases))
         for _ in range(12):
             cloud_pub.publish(point_cloud2.create_cloud_xyz32(
                 Header(stamp=rospy.Time.now(), frame_id='UAV0/camera_init'), scans if xyz else [(2., 1., .5)]))
             time.sleep(.15)
         freeze = rospy.ServiceProxy('/UAV0/rrt/freeze_map', Trigger)()
         assert freeze.success, freeze.message
+        if args.stationary:
+            returns = [(5., -1., .65)]
+            def scan(_):
+                cloud_pub.publish(point_cloud2.create_cloud_xyz32(
+                    Header(stamp=rospy.Time.now(), frame_id='UAV0/camera_init'), returns))
+            scanner = rospy.Timer(rospy.Duration(.1), scan)
+
+            def obstruct():
+                wait_for(lambda: routes and trajectories)
+                assert trajectories[0]['order'] == 5, trajectories
+                p = routes[0].poses[len(routes[0].poses)//2].pose.position
+                if args.stationary == 'blocked':
+                    returns.append((4., 4., .5))
+                    wait_for(lambda: any(e.startswith('BLOCKED') for e in events))
+                    return
+                returns.extend([(p.x+x, p.y+y, z/10+.05) for x in (-.05,.05)
+                                for y in (-.05,.05) for z in range(8)])
+                wait_for(lambda: (len(routes)>1 and len(trajectories)>1 and
+                                  any(e.startswith('READY trajectory=2') for e in events))
+                         or any(e.startswith('BLOCKED') for e in events))
+                print('Stationary events:', events, flush=True)
+                assert len(trajectories)==2 and trajectories[1]['trajectory_id']==2, events
+                assert min(((q.pose.position.x-p.x)**2+(q.pose.position.y-p.y)**2)**.5
+                           for q in routes[-1].poses if q.pose.position.z < .95) > .35
         time.sleep(2.2)
+        if preview:
+            rospy.wait_for_service('/UAV0/rrt/preview', timeout=10)
+            assert rospy.ServiceProxy('/UAV0/rrt/preview', Trigger)().success
+            obstruct()
+            assert not commands and not mode_requests and not goals and not attitudes
+            assert not dict(rospy.get_published_topics()).keys() & {
+                '/UAV0/planning/pos_cmd', '/UAV0/rrt/map_pos_cmd'}
+            print('PASS: disarmed preview replans without command publishers')
+            return
         assert not goals and not mode_requests, 'Must wait for manual arming/OFFBOARD'
         state.armed, state.mode = True, 'OFFBOARD'
         if xyz and use_mpc:
@@ -202,6 +245,28 @@ def main():
         else:
             assert result['start'] == [.01, .01]
             assert result['goal'] == [4., 4.]
+        if args.stationary:
+            wait_for(lambda: commands and len(commands)>80)
+            if args.stationary == 'lost':
+                scanner.shutdown()
+                wait_for(lambda: any(e.startswith('BLOCKED') for e in events))
+                time.sleep(3.5)
+                assert len(trajectories)==1 and commands[-1].velocity.x==commands[-1].velocity.y==0.
+                print('PASS: scan loss stops reference, no automatic restart')
+                return
+            obstruct()
+            if args.stationary == 'blocked':
+                time.sleep(.5)
+                assert len(trajectories)==1 and not mode_requests
+                assert commands[-1].velocity.x==commands[-1].velocity.y==commands[-1].velocity.z==0.
+                print('PASS: blocked goal holds at stop, no fallback to old trajectory')
+                return
+            wait_for(lambda: commands[-1].trajectory_id==2)
+            i = next(i for i,c in enumerate(commands) if c.trajectory_id==2)
+            assert commands[i-1].velocity.x == commands[i-1].velocity.y == commands[i-1].velocity.z == 0.
+            assert abs(commands[i].position.x-commands[i-1].position.x)<.001
+            assert any(e.startswith('BRAKING') for e in events)
+            result = trajectories[-1]
         print('Trajectory ready; testing full %.2fs flight without goal dwell' % sum(result['duration']), flush=True)
         if args.mpc_ch10:
             wait_for(lambda: any('收到 PositionCommand' in m for m in mpc_logs), timeout=15)

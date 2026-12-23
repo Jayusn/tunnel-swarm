@@ -17,6 +17,7 @@ exec rosbag record --split --size=1024 \
   /UAV0/rrt/scene \
   /UAV0/rrt/mission_goal \
   /UAV0/rrt/mission_status \
+  /UAV0/rrt/replan_status \
   /UAV0/rrt/polynomial \
   /UAV0/rrt/path \
   /UAV0/planning/pos_cmd \

@@ -46,6 +46,8 @@ class Mission:
         self.goal_pub = rospy.Publisher('~goal', PoseStamped, queue_size=1)
         self.mode_client = rospy.ServiceProxy('~request_land', Trigger)
         self.set_phase("WAIT_START")
+        self.online_static = rospy.get_param('~online_static', False)
+        self.paused = False
         self.subscribers = [
             rospy.Subscriber('~odom', Odometry, self.on_odom, queue_size=1),
             rospy.Subscriber('~state', State, self.on_state, queue_size=1),
@@ -55,6 +57,8 @@ class Mission:
         self.subscribers.extend([
             rospy.Subscriber('/UAV0/mavros/rc/in', RCIn, self.on_rc, queue_size=1),
             rospy.Subscriber('/UAV0/mission/rc_land_active', Bool, self.on_rc_land, queue_size=1)])
+        if self.online_static:
+            self.subscribers.append(rospy.Subscriber('/UAV0/rrt/replan_status', String, self.on_replan))
         self.timer = rospy.Timer(rospy.Duration(.05), self.tick)
 
     def on_rc(self, msg):
@@ -102,9 +106,13 @@ class Mission:
         with self.lock:
             self.map_ready = ready
 
+    def on_replan(self, msg):
+        with self.lock:
+            self.paused = not msg.data.startswith('READY ')
+
     def on_result(self, msg):
         with self.lock:
-            if self.phase != 'PLANNING':
+            if self.phase != 'PLANNING' and not (self.online_static and self.phase == 'FLYING'):
                 return
             try:
                 data = json.loads(msg.data)
@@ -118,7 +126,8 @@ class Mission:
                     raise ValueError('Invalid trajectory duration')
                 self.trajectory_end = (rospy.Time.from_sec(int(data['execution_start_ns']) / 1e9)
                                        + rospy.Duration(sum(durations)))
-                self.set_phase('FLYING')
+                if self.phase != 'FLYING':
+                    self.set_phase('FLYING')
             except (ValueError, TypeError, KeyError) as error:
                 self.set_phase('FAILED', str(error))
 
@@ -184,7 +193,7 @@ class Mission:
             if not offboard:
                 self.set_phase('CANCELLED', 'OFFBOARD/armed state ended or became stale; no automatic resume')
                 return
-            if self.phase == 'FLYING':
+            if self.phase == 'FLYING' and not self.paused:
                 arrived = now >= self.trajectory_end and self.at_rest(self.goal, now)
                 if self.stable_for(arrived, self.goal_wait, now):
                     self.set_phase('LAND_REQUESTED')

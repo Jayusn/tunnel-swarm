@@ -52,14 +52,17 @@ class SavedMap:
         self.state = None
         self.state_received = rospy.Time(0)
         self.odom_pub = rospy.Publisher('/UAV0/rrt/map_odom', Odometry, queue_size=1)
-        self.command_pub = rospy.Publisher('/UAV0/planning/pos_cmd', PositionCommand, queue_size=1)
+        preview = rospy.get_param('~preview_only', False)
+        if not preview:
+            self.command_pub = rospy.Publisher('/UAV0/planning/pos_cmd', PositionCommand, queue_size=1)
         self.scene_pub = rospy.Publisher('/UAV0/rrt/scene', String, queue_size=1, latch=True)
         self.voxel_pub = rospy.Publisher('/UAV0/rrt/voxel_map', Marker, queue_size=1, latch=True)
         self.scan_pub = rospy.Publisher('/UAV0/rrt/aligned_cloud', PointCloud2, queue_size=1)
         self.result_pub = rospy.Publisher('/UAV0/rrt/map_alignment', String, queue_size=1, latch=True)
         rospy.Subscriber('/UAV0/fast_lio/cloud_registered', PointCloud2, self.cloud, queue_size=1)
         rospy.Subscriber('/UAV0/fast_lio/Odom_high_freq', Odometry, self.odom, queue_size=1)
-        rospy.Subscriber('/UAV0/rrt/map_pos_cmd', PositionCommand, self.command, queue_size=1)
+        if not preview:
+            rospy.Subscriber('/UAV0/rrt/map_pos_cmd', PositionCommand, self.command, queue_size=1)
         rospy.Subscriber('/UAV0/mavros/state', State, self.state_callback, queue_size=1)
         self.service = rospy.Service('/UAV0/rrt/freeze_map', Trigger, self.localize)
         self.publish_map()

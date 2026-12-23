@@ -67,7 +67,7 @@ Visualization Manager:
       Reference Frame: <Fixed Frame>
       Value: true
     - Class: rviz/Path
-      Name: RRT static plan (red)
+      Name: RRT plan (red)
       Enabled: true
       Topic: /UAV0/rrt/path
       Color: 255; 40; 40

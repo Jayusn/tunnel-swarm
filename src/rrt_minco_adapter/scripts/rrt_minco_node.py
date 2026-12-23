@@ -59,9 +59,18 @@ class RrtMincoNode:
         self.trajectory_id = 0
         self.polynomial_pub = rospy.Publisher('~polynomial', String, queue_size=1)
         self.path_pub = rospy.Publisher('~path', RosPath, queue_size=1, latch=True)
-        self.command_pub = rospy.Publisher('~pos_cmd', PositionCommand, queue_size=1)
+        self.monitor = None
+        self.preview = rospy.get_param('~preview_only', False)
+        if self.preview or rospy.get_param('~online_static', False):
+            if not self.xyz:
+                raise ValueError('Online static mode requires rrt3d')
+            from static_watch import Monitor
+            self.monitor = Monitor(self, self.preview)
+        if not self.preview:
+            self.command_pub = rospy.Publisher('~pos_cmd', PositionCommand, queue_size=1)
         self.odom_sub = rospy.Subscriber('~odom', Odometry, self.on_odom, queue_size=1)
-        self.goal_sub = rospy.Subscriber('~goal', PoseStamped, self.on_goal, queue_size=1)
+        if not self.preview:
+            self.goal_sub = rospy.Subscriber('~goal', PoseStamped, self.on_goal, queue_size=1)
         self.scene_sub = rospy.Subscriber('~scene', String, self.on_scene, queue_size=1)
         self.rc_land_sub = rospy.Subscriber(
             "/UAV0/mission/rc_land_active", Bool, self.on_rc_land, queue_size=1)
@@ -70,7 +79,9 @@ class RrtMincoNode:
                 '/mpc_controller_node/mpc/reference_trajectory', RosPath, self.on_reference, queue_size=1)
             self.status_sub = rospy.Subscriber('/UAV0/rrt/mission_status', String, self.on_status)
         self.timer = rospy.Timer(rospy.Duration(.02), self.on_timer)
-        rospy.loginfo('%s ready: static scene, frame=%s', self.planner, self.frame)
+        rospy.loginfo('%s ready: %s, frame=%s', self.planner,
+                      'preview' if self.preview else 'online static' if self.monitor else 'static scene',
+                      self.frame)
 
     def on_status(self, msg):
         # A mission can be cancelled while the static solver is still running.
@@ -169,6 +180,16 @@ class RrtMincoNode:
                 reference_z = local_z + scene['local_to_map_z']
                 if 0. <= (rospy.Time.now() - stamp).to_sec() <= 1. and math.isfinite(reference_z):
                     start_z = reference_z
+            if self.monitor:
+                if self.active or self.monitor.blocked or not self.monitor.ready(rospy.Time.now()):
+                    self.fail(request, 'Need fresh aligned scans and no active trajectory')
+                    return
+                scene = self.monitor.scene
+                odom = copy.deepcopy(odom)
+                if self.preview:
+                    start_z = .5 + scene['local_to_map_z']
+                self.monitor.job = (msg, odom, request, yaw)
+                self.monitor.report('PLANNING')
             self.busy = True
         threading.Thread(target=self.plan, args=(msg, odom, request, yaw, scene, start_z), daemon=True).start()
 
@@ -180,7 +201,22 @@ class RrtMincoNode:
                 scene['boundary_clearance'] = self.boundary_clearance
             if self.xyz:
                 from plan_rrt import solve_3d
-                trajectory, result = solve_3d(scene, [p.x, p.y, start_z], [g.x, g.y, g.z])
+                if self.monitor:
+                    from static_watch import certified
+                for attempt in range(3):
+                    trajectory, result = solve_3d(scene, [p.x, p.y, start_z], [g.x, g.y, g.z])
+                    if not self.monitor:
+                        break
+                    with self.lock:
+                        if self.stopped or self.monitor.blocked:
+                            return
+                        latest = self.monitor.scene
+                    if certified(latest, trajectory):
+                        break
+                    if latest is scene or attempt == 2:
+                        raise ValueError('New obstacle during solve or uncertified route')
+                    self.monitor.report('REPLANNING: 求解期间发现新障碍，更新地图')
+                    scene = latest
             elif self.planner == 'super':
                 from plan_super import solve as super_solve
                 trajectory, result = super_solve(scene, [p.x, p.y], [g.x, g.y], height=g.z, **self.options)
@@ -202,10 +238,24 @@ class RrtMincoNode:
                 pose.pose.orientation.z = math.sin(yaw / 2)
                 pose.pose.orientation.w = math.cos(yaw / 2)
                 path.poses.append(pose)
+            if self.monitor:
+                # Recheck only if more points arrived while preparing ROS messages.
+                for _ in range(5):
+                    if latest is self.monitor.scene:
+                        break
+                    latest = self.monitor.scene
+                    if not certified(latest, trajectory):
+                        raise ValueError('New obstacle during solve or uncertified route')
             with self.lock:
                 if self.stopped:
                     return
                 start_time = rospy.Time.now()
+                if self.monitor:
+                    if (self.monitor.blocked or not self.monitor.ready(start_time)
+                            or latest is not self.monitor.scene or self.odom is None
+                            or not 0 <= (start_time-self.odom.header.stamp).to_sec() <= .5):
+                        raise ValueError('Stale input, map changed or stop not certified')
+                    self.monitor.brake = None
                 self.trajectory_id += 1
                 result.update(frame_id=self.frame, dimensions=3, start_ns=request,
                               execution_start_ns=str(start_time.to_nsec()),
@@ -218,10 +268,19 @@ class RrtMincoNode:
                 self.polynomial_pub.publish(String(data=json.dumps(result, allow_nan=False)))
                 self.path_pub.publish(path)
                 self.active = (trajectory, start_time, g.z, yaw, self.trajectory_id)
+                if self.monitor:
+                    self.monitor.report('READY trajectory=%d added=%d' % (
+                        self.trajectory_id, len(self.monitor.watch.added)))
             rospy.loginfo('%s trajectory %d ready: %.3fs planning, %.3fs duration',
                           self.planner, self.trajectory_id, result['total_wall_s'], trajectory.total_time)
         except Exception as error:
-            self.fail(request, error)
+            with self.lock:
+                if self.monitor:
+                    self.monitor.blocked = True
+                    self.monitor.report('BLOCKED: '+str(error))
+                    self.path_pub.publish(RosPath(header=goal.header))
+                if not self.monitor or not self.active:
+                    self.fail(request, error)
         finally:
             with self.lock:
                 self.busy = False
@@ -229,6 +288,15 @@ class RrtMincoNode:
     def on_timer(self, _event):
         with self.lock:
             if self.active is None:
+                return
+            if self.preview:
+                if not self.monitor.ready(rospy.Time.now()):
+                    self.active = None
+                    self.monitor.blocked = True
+                    path = RosPath()
+                    path.header.frame_id = self.frame
+                    self.path_pub.publish(path)
+                    self.monitor.report('BLOCKED: 预览点云中断，重启地面测试')
                 return
             trajectory, start, height, yaw, trajectory_id = self.active
             now = rospy.Time.now()
@@ -239,6 +307,10 @@ class RrtMincoNode:
             jerk = trajectory.derivative(t, 3)
             if elapsed >= trajectory.total_time:
                 velocity = acceleration = jerk = np.zeros(len(position))
+            if self.monitor:
+                braking = self.monitor.tick(now, elapsed)
+                if braking is not None:
+                    position, velocity, acceleration, jerk = braking
             msg = PositionCommand()
             msg.header.stamp, msg.header.frame_id = now, self.frame
             for field, values in ((msg.position, position), (msg.velocity, velocity),

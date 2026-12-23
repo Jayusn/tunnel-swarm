@@ -3,7 +3,9 @@
 set -e
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 if [[ "${1:-}" == "--help" ]]; then
-  echo '用法：bash ~/match_ws/shfiles/start_rrt_flight_all.sh [rrt|rrt3d|super|diff] [保存地图JSON路径]'
+  echo '用法：bash ~/match_ws/shfiles/start_rrt_flight_all.sh [rrt|rrt3d|rrt3d_ground|rrt3d_online|super|diff] [保存地图JSON路径]'
+  echo 'rrt3d_ground 只进行未解锁感知和地面重规划，无控制器和飞行指令。'
+  echo 'rrt3d_online 实验入口，增加静止障碍检测、制动和重规划。两者均需要保存地图。'
   echo 'rrt3d 必须指定已保存的三维地图，仅静态规划。'
   echo '启动基础链路、所选规划任务、AutoTrans MPC和RViz；提供地图路径时加载旧地图，否则新建FUEL地图。'
   echo '先在地面退出上一轮任务/建图/控制器；已有雷达、定位和MAVROS保留。'
@@ -13,6 +15,12 @@ if [[ "${1:-}" == "--help" ]]; then
 fi
 planner="${1:-rrt}"
 map_file="${2:-}"
+online=false
+ground=false
+case "$planner" in
+  rrt3d_ground) ground=true; online=true; planner=rrt3d ;;
+  rrt3d_online) online=true; planner=rrt3d ;;
+esac
 if [[ -n "$map_file" ]]; then
   [[ -f "$map_file" ]] || { echo "地图不存在：$map_file" >&2; exit 1; }
   map_file="$(realpath -- "$map_file")"
@@ -23,7 +31,7 @@ if [[ "$planner" == rrt3d && -z "$map_file" ]]; then
   echo 'rrt3d 需要指定已保存的三维地图 JSON' >&2
   exit 2
 fi
-case "$planner" in rrt|rrt3d|super|diff) ;; *) echo '用法：start_rrt_flight_all.sh [rrt|rrt3d|super|diff] [保存地图JSON路径]' >&2; exit 2 ;; esac
+case "$planner" in rrt|rrt3d|super|diff) ;; *) echo '用法：start_rrt_flight_all.sh [rrt|rrt3d|rrt3d_ground|rrt3d_online|super|diff] [保存地图JSON路径]' >&2; exit 2 ;; esac
 if [[ "$planner" == diff && ! -x "$HOME/diff_official_bundle/adapter_ws/devel/lib/diff_planner/diff_static_planner" ]]; then
   echo '请先编译官方 Diff：bash ~/match_ws/src/rrt_minco_adapter/official_diff/build.sh' >&2
   exit 2
@@ -73,7 +81,13 @@ if [[ -z "$nodes" ]]; then
   done
   [[ -n "$nodes" ]] || { echo 'ROS master启动失败'; exit 1; }
 fi
-if ! has_node /UAV0/mavros; then start bash "${SCRIPT_DIR}/run.sh"; fi
+if ! has_node /UAV0/mavros; then
+  if "$ground"; then
+    start roslaunch cxr_ego_ctrl mavros_uav.launch vehicle_ns:=UAV0
+  else
+    start bash "${SCRIPT_DIR}/run.sh"
+  fi
+fi
 if ! has_node /UAV0/livox_lidar_publisher2; then
   start roslaunch livox_ros_driver2 msg_MID360.launch vehicle_ns:=UAV0 msg_frame_id:=UAV0/livox_frame publish_freq:=10.0
 fi
@@ -84,6 +98,14 @@ if ! has_node /UAV0/laserMapping; then
 fi
 wait_topic /UAV0/fast_lio/Odom_high_freq
 wait_topic /UAV0/fast_lio/cloud_registered
+if "$ground"; then
+  wait_topic /UAV0/mavros/state
+  start roslaunch rrt_minco_adapter point_to_point_mission.launch planner:=rrt3d map_file:="$map_file" online_static:=true preview_only:=true
+  start roslaunch rrt_minco_adapter live_voxels.launch saved_map:=true
+  echo '仅地面预览，保持未解锁。先调用 /UAV0/rrt/freeze_map，配准后等待点云，再调用 /UAV0/rrt/preview。'
+  wait
+  exit 0
+fi
 if ! has_node /UAV0_fastlio_laser_transfer; then
   start python3 "${SCRIPT_DIR}/../src/cxr_ego_ctrl/src/laser_mid360.py" iris 0 fastlio off _odom_topic:=/UAV0/fast_lio/Odom_high_freq
 fi
@@ -92,11 +114,15 @@ wait_topic /UAV0/livox/imu_mps2
 wait_topic /UAV0/mavros/esc_status
 wait_topic /UAV0/mavros/rc/in
 start roslaunch rrt_minco_adapter autotrans_controller.launch
-start rosrun rrt_minco_adapter start_flight.sh planner:="$planner" map_file:="$map_file"
+start rosrun rrt_minco_adapter start_flight.sh planner:="$planner" map_file:="$map_file" online_static:="$online"
 if [[ "$planner" == rrt3d ]]; then
   start roslaunch rrt_minco_adapter live_voxels.launch saved_map:=true
-  echo '配准后显示实时栅格，勾选 Static planning map 对照静态地图。实时层不参与避障。'
-  echo '三维静态模式，仅避让地图记录的体素。请核对实时配准、净空与实际起飞高度。'
+  if "$online"; then
+    echo '实验模式，仅处理新增静止障碍。监控 /UAV0/rrt/replan_status，无法保证避让突然近距离出现的障碍。'
+  else
+    echo '配准后显示实时栅格，勾选 Static planning map 对照静态地图。实时层不参与避障。'
+    echo '三维静态模式，仅避让地图记录的体素。请核对实时配准、净空与实际起飞高度。'
+  fi
 else
   start roslaunch rrt_minco_adapter grid_map_view.launch start_mapper:=false frame_id:="$map_frame"
 fi

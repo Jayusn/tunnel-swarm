@@ -1,4 +1,6 @@
 <launch>
+  <arg name="online_static" default="false"/>
+  <arg name="preview_only" default="false"/>
   <arg name="planner" default="rrt"/>
   <!-- bounds 是操作者确认已完整扫描的静态区域，不从障碍点外接框推断。 -->
   <arg name="xmin" default="-2.0"/>
@@ -42,6 +44,8 @@
     <arg name="map_size_z" value="$(arg map_size_z)"/>
   </include>
   <node pkg="rrt_minco_adapter" type="rrt_minco_node.py" name="rrt_minco_adapter" output="screen">
+    <param name="online_static" value="$(arg online_static)"/>
+    <param name="preview_only" value="$(arg preview_only)"/>
     <param name="planner" value="$(arg planner)"/>
     <param name="boundary_clearance" value="$(arg boundary_clearance)"/>
     <param name="scene_file" value="" type="str"/>
