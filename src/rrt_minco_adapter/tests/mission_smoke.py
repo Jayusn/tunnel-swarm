@@ -167,7 +167,7 @@ def main():
                 odom.pose.pose.position.z = .473 * i / 33
                 time.sleep(.1)
             wait_for(lambda: references and abs(references[-1] - .5) < .001)
-            assert rospy.get_param('/mpc_controller_node/force_estimator/max_applied_force_rate_z') == 1.
+            assert rospy.get_param('/mpc_controller_node/force_estimator/max_applied_force_rate_z') == 0.
             references.clear()
             if args.mpc_ch10:
                 rc.channels[7] = 1500

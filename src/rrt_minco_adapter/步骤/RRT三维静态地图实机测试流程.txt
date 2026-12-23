@@ -23,7 +23,7 @@ rosparam get /mpc_controller_node/takeoff/preserve_transition_z
 rosparam get /mpc_controller_node/force_estimator/max_applied_force_rate_z
 rostopic echo -n 1 /UAV0/mavros/state
 
-应依次为 rrt3d、保存地图路径、true、1.0。确认 connected: True、armed: False。
+应依次为 rrt3d、保存地图路径、true、0.0。确认 connected: True、armed: False。
 
 终端 3 ｜ ② 机体静止，每次启动只匹配一次
 rosservice call /UAV0/rrt/freeze_map "{}"
@@ -33,7 +33,7 @@ rostopic echo -n 1 /UAV0/rrt/map_odom/pose/pose
 rostopic echo -n 1 /UAV0/rrt/mission_status
 
 应在原点附近、状态 WAIT_START。勾选 Static planning map 核对与实时栅格重合，核对后取消勾选。
-彩色为最近 0.6 秒回波，灰色为历史快照（保留 3 秒，可取消 Recent returns）。
+彩色为最近 0.6 秒回波，灰色为历史快照（保留 3 秒，默认隐藏，勾选 Recent returns 可显示）。
 黑色机模跟随定位，红线为规划，绿线为实测航迹。空白不等于安全，实时层不参与避障。
 
 终端 3 ｜ ③ 诊断录包，看到 Recording to 后保持运行

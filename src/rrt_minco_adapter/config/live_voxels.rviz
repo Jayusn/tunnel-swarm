@@ -29,8 +29,8 @@ Visualization Manager:
       Value: false
     - Class: rviz/PointCloud2
       Name: Recent returns (3 s, gray)
-      Enabled: true
-      Value: true
+      Enabled: false
+      Value: false
       Topic: /UAV0/rrt/recent_voxels
       Queue Size: 1
       Style: Boxes

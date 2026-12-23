@@ -80,7 +80,7 @@ rosparam get /mpc_controller_node/force_estimator/max_applied_force_rate_z
 rosnode list
 rostopic echo -n 1 /UAV0/mavros/state
 
-   后两个参数应分别为 true 和 1.0。若缺失或不符，先在地面核对构建与启动入口。
+   后两个参数应分别为 true 和 0.0。若缺失或不符，先在地面核对构建与启动入口。
    规划器应为 rrt3d，地图路径应与终端 1 一致。若提示无法连接 master，先检查终端 1、
    IP 和 ROS_MASTER_URI。不要另启动第二套 MAVROS 或 FAST-LIO。
    确认 /rrt_saved_map、/rrt_minco_adapter、/rrt_point_to_point_mission、
@@ -181,7 +181,7 @@ E ｜ 落地后复核 CH8 切换前后各 2 秒
    若切换前参考已到 0.500 m、实测 0.473 m，预期参考保持约 0.500 m，首条指令也约 0.500 m。
    地图指令 /UAV0/rrt/map_pos_cmd 与本地指令有配准偏移，不可直接比较两者的高度。
    对照 /mpc_controller_node/mpc/force 与 /mpc_controller_node/mpc/force_applied 的 linear.z。
-   补偿有效期间 Z 变化率上限 1.0 N/s，100 Hz 时每周期约 0.01 N。降落或估计无效时仍可直接清零。
+   Z 轴补偿变化率设为 0.0，保留补偿，不限制每周期变化量。降落或估计无效时仍可直接清零。
    结合 /UAV0/fast_lio/Odom_high_freq 的 Z、垂直速度和 /UAV0/mavros/setpoint_raw/attitude 的 thrust
    判断机体是否下沉。若再次明显下沉，暂停航线测试并保留两份录包和 ULog。模拟验证未覆盖真实动力响应。
 
