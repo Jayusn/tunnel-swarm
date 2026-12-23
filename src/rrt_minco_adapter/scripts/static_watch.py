@@ -1,9 +1,12 @@
 """Stationary returns in the registered frame, shared by preview and execution."""
 from collections import deque
+from concurrent.futures import Future
+import threading
+import time
 import numpy as np
 from scipy.spatial import cKDTree
 from online_sim import braking_progress, interval_free
-from preview_3d import VoxelScene
+from preview_3d import VoxelScene, lateral_backups
 
 
 class StaticWatch:
@@ -109,7 +112,7 @@ class Monitor:
         self.preview = preview
         self.watch = self.scene = self.brake = self.job = None
         self.blocked = False
-        self.hold = None
+        self.hold = self.backup = None
         self.poses = deque(maxlen=120)
         self.failed_scene = self.endpoints = self.conflict = None
         self.retry_after = 0.
@@ -261,15 +264,66 @@ class Monitor:
             if self.brake:
                 b, duration = self.brake
                 self.hold = brake_sample(tr, b, (rospy.Time.now()-start).to_sec()-b, duration)[0]
-                self.blocked = True
-                self.mark(self.blockers(scene)[0])
-                self.report('CONFLICT: 制动段受阻，无法保证净空，需人工接管')
+                self.stop_conflict(rospy.Time.now(), '制动段受阻，无法保证净空')
             elif self.preview:
                 self.report('CONFLICT: 地面重规划')
                 n.active = None
                 self.restart(tr.derivative(0))
             else:
                 self.begin_brake(rospy.Time.now(), '新增障碍')
+
+    def search_sides(self, position, diagnostic=False):
+        """Never wait for MINCO on the point cloud or command callback."""
+        import rospy
+        n = self.node
+        snapshot, active = self.scene, n.active
+        goal = tuple(self.endpoints[1])
+        start = tuple(position)
+        future = Future()
+        began = time.monotonic()
+        self.backup = None if diagnostic else future
+
+        def compute():
+            try:
+                candidates = lateral_backups(snapshot, start, goal)
+                with n.lock:
+                    latest = self.scene
+                    if n.stopped or n.active is not active or self.blocked != diagnostic:
+                        future.set_result([])
+                        return
+                valid = [(m, tr) for m, tr in candidates if certified(latest, tr)]
+                for metrics, _ in valid:
+                    metrics['backup_wall_s'] = time.monotonic()-began
+                future.set_result(valid)
+                names = ', '.join(m['bias'] for m, _ in valid) or '无可用候选'
+                rospy.loginfo('[RRT3D] %s %s', '冲突时实测位置试算（不执行）' if diagnostic
+                              else '制动期间备用路线', names)
+            except Exception as error:
+                if not future.done():
+                    future.set_result([])
+                rospy.logwarn('[RRT3D] 备用搜索失败：%s', error)
+
+        threading.Thread(target=compute, daemon=True).start()
+
+    def stop_conflict(self, now, reason):
+        self.blocked = True
+        self.backup = None
+        self.report('CONFLICT: '+reason+'，需人工接管')
+        if self.conflict is None:
+            return
+        self.mark(self.blockers(self.scene)[0])
+        # An obstructed brake cannot authorize automatic flight. Still evaluate
+        # both sides from measured XYZ rather than the invalid stop target.
+        odom = self.node.odom
+        if (odom is not None and self.ready(now)
+                and 0 <= (now-odom.header.stamp).to_sec() <= .5):
+            p = odom.pose.pose.position
+            self.search_sides((p.x, p.y, p.z), diagnostic=True)
+
+    def settled(self, position):
+        p, v = self.node.odom.pose.pose.position, self.node.odom.twist.twist.linear
+        return (np.linalg.norm(np.array([p.x,p.y,p.z])-position) <= .1
+                and np.linalg.norm([v.x,v.y,v.z]) <= .1)
 
     def begin_brake(self, now, reason):
         n = self.node
@@ -281,15 +335,13 @@ class Monitor:
         self.brake = (b, duration or 3.)
         if duration is None or not certified(self.scene, tr, b, b+self.brake[1]/2):
             self.hold = tr.derivative(b)
-            self.blocked = True
-            if self.conflict is not None:
-                self.mark(self.blockers(self.scene)[0])
-            self.report('CONFLICT: 无法保证制动净空，需人工接管')
+            self.stop_conflict(now, '无法保证制动净空')
         else:
             self.report('BRAKING: '+reason)
+            if not self.blocked:
+                self.search_sides(brake_sample(tr, b, duration, duration)[0])
 
     def restart(self, position):
-        import threading
         n = self.node
         goal, odom, request, yaw = self.job
         odom.pose.pose.position.x, odom.pose.pose.position.y = map(float, position[:2])
@@ -313,9 +365,7 @@ class Monitor:
         b, duration = self.brake
         state = brake_sample(n.active[0], b, elapsed-b, duration)
         if elapsed-b >= duration and not self.blocked and not n.busy:
-            p, v = n.odom.pose.pose.position, n.odom.twist.twist.linear
-            if (np.linalg.norm(np.array([p.x,p.y,p.z])-state[0]) <= .1
-                    and np.linalg.norm([v.x,v.y,v.z]) <= .1):
+            if self.settled(state[0]):
                 self.restart(state[0])
             elif elapsed-b > duration+3.:
                 self.blocked = True

@@ -195,6 +195,46 @@ def quality(trajectory, scene):
                 turn_rad=float(turn), extra_gap_capped_m=float(gap))
 
 
+def lateral_backups(data, start, goal, seed=7):
+    """Short RRT searches via opposite sides of the first obstructed chord segment."""
+    scene = VoxelScene(dict(scene=data, voxels=data['voxels']))
+    search = scene.padded(.035)
+    a, b = np.asarray(start, float), np.asarray(goal, float)
+    delta = b-a
+    span = np.linalg.norm(delta[:2])
+    if span < .1 or not all(search.free(p, p) for p in (a, b)):
+        return []
+    normal = np.array([-delta[1], delta[0], 0.])/span
+    # Pick lateral guides from the inflated obstacle footprint. Only the
+    # sampling domain is local; all edges and MINCO curves use the full map.
+    chord = np.linspace(a, b, max(3, int(np.ceil(np.linalg.norm(delta)/.1))+1))
+    center = next((p for p in chord if not search.free(p, p)), (a+b)/2)
+    candidates = []
+    for side, name in ((1, 'local_left'), (-1, 'local_right')):
+        for offset in (.6, 1., 1.4):
+            pivot = center + side*offset*normal
+            if not search.free(pivot, pivot):
+                continue
+            try:
+                route = [tuple(a)]
+                for end in (pivot, b):
+                    base = np.asarray(route[-1])
+                    low = np.maximum(search.low, np.minimum(base, end)-.7)
+                    high = np.minimum(search.high, np.maximum(base, end)+.7)
+                    leg, _ = plan(search, base, end, seed=seed+side,
+                                  sample_bounds=tuple(np.column_stack((low, high)).ravel()),
+                                  line_bias=.65, timeout=.12, optimization_time=.015)
+                    route.extend(leg[1:])
+                curve = build_trajectory(route, scene, speed=.2, acceleration=.8,
+                                         position_length_weight=1., position_speed_weight=1.,
+                                         time_optimization=False, pair_search=False)
+            except (RuntimeError, ValueError, np.linalg.LinAlgError):
+                continue
+            candidates.append((dict(quality(curve, scene), bias=name), curve))
+            break
+    return sorted(candidates, key=lambda pair: pair[0]['score'])
+
+
 def guided_plan(scene, search, start, goal, seed, fit):
     for point in (start, goal):
         if not search.free(point, point):

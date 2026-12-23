@@ -34,6 +34,10 @@ def solve_3d(scene, start, goal):
     began = time.monotonic()
     trajectory = plan_trajectory(dict(scene=scene, voxels=scene['voxels']),
                                  start=tuple(start), goal=tuple(goal))
+    return polynomial_3d(trajectory, start, goal, began)
+
+
+def polynomial_3d(trajectory, start, goal, began):
     # MINCO stores increasing powers of normalized piece time. The ROS
     # polynomial topic uses decreasing powers of local time in seconds.
     dt = trajectory.durations

@@ -92,3 +92,55 @@ class StaticWatchTests(unittest.TestCase):
         monitor.begin_brake(rospy.Time.from_sec(b), 'test')
         self.assertTrue(monitor.blocked)
         np.testing.assert_allclose(monitor.hold, tr.derivative(b), atol=1.e-7)
+
+    def test_lateral_routes_and_new_obstruction(self):
+        from preview_3d import lateral_backups
+        scene = dict(self.scene, voxels=[[1.5,0.,z] for z in (.2,.6,1.,1.4)])
+        routes = lateral_backups(scene, (0.,0.,.5), (3.,0.,.5))
+        self.assertEqual({m['bias'] for m, _ in routes}, {'local_left', 'local_right'})
+        self.assertLessEqual(routes[0][0]['score'], routes[1][0]['score'])
+        for metrics, tr in routes:
+            self.assertTrue(certified(scene, tr))
+            mid = tr.points[len(tr.points)//2]
+            self.assertEqual(mid[1] > 0, metrics['bias'] == 'local_left')
+            changed = dict(scene, voxels=scene['voxels']+[mid])
+            self.assertFalse(certified(changed, tr))
+        self.assertFalse(lateral_backups(scene, (1.5,0.,.5), (3.,0.,.5)))
+
+    def test_conflict_search_uses_measured_pose_without_releasing_hold(self):
+        from nav_msgs.msg import Odometry
+        monitor = Monitor.__new__(Monitor)
+        monitor.node = SimpleNamespace(odom=Odometry())
+        monitor.node.odom.pose.pose.position.x = 1.7
+        now = monitor.node.odom.header.stamp = rospy.Time(10)
+        monitor.ready = Mock(return_value=True)
+        monitor.report = monitor.mark = Mock()
+        monitor.blockers = Mock(return_value=([], '', False))
+        monitor.scene = self.scene
+        monitor.conflict = object()
+        monitor.hold = np.array([1.76,0.,.5])
+        monitor.search_sides = Mock()
+        monitor.stop_conflict(now, 'test')
+        monitor.search_sides.assert_called_once_with((1.7,0.,0.), diagnostic=True)
+        self.assertTrue(monitor.blocked)
+        self.assertIsNone(monitor.backup)
+        np.testing.assert_allclose(monitor.tick(now, 1.)[0], monitor.hold)
+
+    def test_cancel_during_backup_drops_candidate(self):
+        from threading import Lock, Event
+        from unittest.mock import patch
+        monitor = Monitor.__new__(Monitor)
+        monitor.scene = self.scene
+        monitor.endpoints = ([0.,0.,.5], [3.,0.,.5])
+        monitor.node = SimpleNamespace(active=object(), stopped=False, lock=Lock())
+        monitor.blocked = False
+        release = Event()
+        def slow(*args):
+            release.wait(2.)
+            return [({}, object())]
+        with patch('static_watch.lateral_backups', side_effect=slow), patch('static_watch.certified') as check:
+            monitor.search_sides(monitor.endpoints[0])
+            monitor.node.stopped = True
+            release.set()
+            self.assertEqual(monitor.backup.result(timeout=3.), [])
+            check.assert_not_called()

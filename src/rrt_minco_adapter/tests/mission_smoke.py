@@ -20,7 +20,7 @@ def main():
     parser.add_argument("--mpc-ch10", action="store_true", help="真实MPC接收RRT参考并验证CH10中断，模拟传感器")
     parser.add_argument("--mpc-land", action="store_true", help="验证到点MPC降落及落地后停发")
     parser.add_argument('--planner', choices=['rrt', 'rrt3d', 'super'], default='rrt')
-    parser.add_argument('--stationary', choices=['preview', 'flight', 'lost', 'blocked'])
+    parser.add_argument('--stationary', choices=['preview', 'flight', 'lost', 'blocked', 'brake_conflict'])
     args = parser.parse_args()
     preview = args.stationary == 'preview'
     if args.stationary and (args.planner != 'rrt3d' or (preview and (args.mpc_land or args.mpc_ch10))):
@@ -42,6 +42,7 @@ def main():
     directory = Path(tempfile.mkdtemp(prefix='rrt_mission_test_'))
     os.environ['ROS_LOG_DIR'] = str(directory / 'ros_logs')
     processes, files = [], []
+    timer = scanner = None
     try:
         def spawn(command, filename):
             output = open(directory / filename, 'w')
@@ -190,6 +191,16 @@ def main():
                 layers = max(8, int(np.ceil(p.z*10)))
                 returns.extend([(p.x+x, p.y+y, z/10+.05) for x in (-.05,.05)
                                 for y in (-.05,.05) for z in range(layers)])
+                if args.stationary == 'brake_conflict':
+                    wait_for(lambda: any(e.startswith('BRAKING') for e in events))
+                    stop = commands[-1].position
+                    returns.append((stop.x, stop.y, stop.z))
+                    wait_for(lambda: any(e.startswith('CONFLICT') for e in events))
+                    time.sleep(2.)
+                    assert len(trajectories) == 1 and commands[-1].trajectory_id == 1
+                    assert commands[-1].velocity.x == commands[-1].velocity.y == commands[-1].velocity.z == 0.
+                    print('PASS: conflict invalidates pending backups and holds')
+                    return
                 wait_for(lambda: (len(routes)>1 and len(trajectories)>1 and
                                   any(e.startswith('READY trajectory=2') for e in events))
                          or any(e.startswith('BLOCKED') for e in events))
@@ -271,6 +282,8 @@ def main():
                 print('PASS: scan loss stops reference, no automatic restart')
                 return
             obstruct()
+            if args.stationary == 'brake_conflict':
+                return
             if args.stationary == 'blocked':
                 time.sleep(.5)
                 assert len(trajectories)==1 and not mode_requests
@@ -283,6 +296,8 @@ def main():
             assert abs(commands[i].position.x-commands[i-1].position.x)<.001
             assert any(e.startswith('BRAKING') for e in events)
             result = trajectories[-1]
+            if args.mpc_ch10:
+                assert result['selection']['selected'] in ('local_left', 'local_right')
         print('Trajectory ready; testing full %.2fs flight without goal dwell' % sum(result['duration']), flush=True)
         if args.mpc_ch10:
             wait_for(lambda: any('收到 PositionCommand' in m for m in mpc_logs), timeout=15)
@@ -343,6 +358,10 @@ def main():
         rospy.signal_shutdown('test finished')
         print('PASS: manual takeoff gate, no start dwell, actual RRT trajectory, no arrival dwell, AUTO.LAND, grounded/disarmed completion')
     finally:
+        for worker in (scanner, timer):
+            if worker is not None:
+                worker.shutdown()
+                worker.join(timeout=1.)
         for process in reversed(processes):
             if process.poll() is None:
                 os.killpg(process.pid, signal.SIGINT)

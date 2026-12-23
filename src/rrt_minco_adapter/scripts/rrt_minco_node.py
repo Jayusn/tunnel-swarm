@@ -6,6 +6,7 @@ import math
 from pathlib import Path
 import sys
 import threading
+import time
 
 import numpy as np
 import rospkg
@@ -205,11 +206,33 @@ class RrtMincoNode:
             if self.boundary_clearance is not None:
                 scene['boundary_clearance'] = self.boundary_clearance
             if self.xyz:
-                from plan_rrt import solve_3d
+                from plan_rrt import polynomial_3d, solve_3d
+                start_xyz, goal_xyz = [p.x, p.y, start_z], [g.x, g.y, g.z]
+                backups = []
                 if self.monitor:
                     from static_watch import certified
+                    future = self.monitor.backup
+                    if future is not None:
+                        backups = future.result()  # planner thread only, after stopping
+                        checked_at = time.monotonic()
+                        with self.lock:
+                            if self.stopped or self.monitor.blocked:
+                                return
+                            scene = attempted = self.monitor.scene
                 for attempt in range(3):
-                    trajectory, result = solve_3d(scene, [p.x, p.y, start_z], [g.x, g.y, g.z])
+                    valid = [(m, tr) for m, tr in backups
+                             if np.allclose(tr.points[0], start_xyz, atol=1.e-6, rtol=0.)
+                             and np.allclose(tr.points[-1], goal_xyz, atol=1.e-6, rtol=0.)
+                             and certified(scene, tr)]
+                    if valid:
+                        selected, trajectory = valid[0]
+                        trajectory.selection = dict(selected=selected['bias'],
+                                                    candidates=[m for m, _ in valid], failures=[])
+                        # Include the work done during braking, excluding idle hold time.
+                        began = checked_at - selected['backup_wall_s']
+                        trajectory, result = polynomial_3d(trajectory, start_xyz, goal_xyz, began)
+                    else:
+                        trajectory, result = solve_3d(scene, start_xyz, goal_xyz)
                     if not self.monitor:
                         break
                     with self.lock:
@@ -260,7 +283,9 @@ class RrtMincoNode:
                             or latest is not self.monitor.scene or self.odom is None
                             or not 0 <= (start_time-self.odom.header.stamp).to_sec() <= .5):
                         raise ValueError('Stale input, map changed or stop not certified')
-                    self.monitor.brake = None
+                    if self.monitor.brake and not self.monitor.settled(start_xyz):
+                        raise ValueError('Brake handoff no longer settled')
+                    self.monitor.brake = self.monitor.backup = None
                     self.monitor.conflict = self.monitor.failed_scene = None
                     self.monitor.mark([])
                 self.trajectory_id += 1
@@ -283,6 +308,8 @@ class RrtMincoNode:
         except Exception as error:
             with self.lock:
                 if self.monitor:
+                    if self.stopped or self.monitor.blocked:
+                        return
                     self.monitor.failed(attempted, error)
                     self.path_pub.publish(RosPath(header=goal.header))
                 if not self.monitor or not self.active:
