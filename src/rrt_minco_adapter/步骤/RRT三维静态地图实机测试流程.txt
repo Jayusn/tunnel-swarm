@@ -1,8 +1,11 @@
-UAV0 ｜ RRT3D 静态地图实飞速查 ｜ 4b2dc3f8
+UAV0 ｜ RRT3D 静态地图实飞速查
 起点附近 (0, 0)，目标 (4, 4, 0.5) m。仅避让已记录体素，无动态重规划。
 先关 TUN，放回建图原点及原朝向。未解锁、非 OFFBOARD、CH8 低、CH10 低。
 新版只做过隔离测试。先完成详细版的地面核验、悬停和短程验证，再执行完整航线。
 校时、定位、电池读数或遥控接管有疑问时不解锁。各段分开执行。
+
+仅看实时栅格（独立运行，不启动飞控任务，不与下面入口同时开）
+bash ~/match_ws/shfiles/start_rrt_mapping.sh live
 
 终端 1 ｜ 启动一次，看到“链路已启动”后保持运行
 bash ~/match_ws/shfiles/start_rrt_flight_all.sh rrt3d "$HOME/rrt_maps/site.json"
@@ -29,7 +32,8 @@ rosservice call /UAV0/rrt/freeze_map "{}"
 rostopic echo -n 1 /UAV0/rrt/map_odom/pose/pose
 rostopic echo -n 1 /UAV0/rrt/mission_status
 
-应在原点附近、状态 WAIT_START。核对 RViz 实时配准点云与地图重合。此时还没有航线。
+应在原点附近、状态 WAIT_START。勾选 Static planning map 核对与实时栅格重合，核对后取消勾选。
+Live lidar voxels 仅显示最近 0.6 秒回波，空白不等于安全，实时层不参与避障。
 
 终端 3 ｜ ③ 诊断录包，看到 Recording to 后保持运行
 rosbag record -o "$HOME/flight_bags/rrt3d_diag" /UAV0/mavros/timesync_status /UAV0/mavros/time_reference /UAV0/rrt/map_alignment /UAV0/rrt/map_odom /UAV0/rrt/map_pos_cmd /mpc_controller_node/mpc/force /mpc_controller_node/mpc/force_applied

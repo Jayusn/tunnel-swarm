@@ -94,7 +94,8 @@ wait_topic /UAV0/mavros/rc/in
 start roslaunch rrt_minco_adapter autotrans_controller.launch
 start rosrun rrt_minco_adapter start_flight.sh planner:="$planner" map_file:="$map_file"
 if [[ "$planner" == rrt3d ]]; then
-  start rosrun rviz rviz __name:=rrt_grid_rviz -d "$(rospack find rrt_minco_adapter)/config/grid_map.rviz" -f "$map_frame" /UAV0/rrt/dry_run_path:=/UAV0/rrt/path
+  start roslaunch rrt_minco_adapter live_voxels.launch saved_map:=true
+  echo '配准后显示实时栅格，勾选 Static planning map 对照静态地图。实时层不参与避障。'
   echo '三维静态模式，仅避让地图记录的体素。请核对实时配准、净空与实际起飞高度。'
 else
   start roslaunch rrt_minco_adapter grid_map_view.launch start_mapper:=false frame_id:="$map_frame"

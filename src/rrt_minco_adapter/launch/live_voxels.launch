@@ -1,0 +1,9 @@
+<launch>
+  <arg name="saved_map" default="false"/>
+  <arg name="frame" default="$(eval 'UAV0/saved_map' if arg('saved_map') else 'UAV0/camera_init')"/>
+  <node pkg="rrt_minco_adapter" type="live_voxels.py" name="rrt_live_voxels" output="screen">
+    <param name="saved_map" value="$(arg saved_map)"/>
+  </node>
+  <node pkg="rviz" type="rviz" name="rrt_grid_rviz"
+        args="-d $(find rrt_minco_adapter)/config/live_voxels.rviz -f $(arg frame)"/>
+</launch>

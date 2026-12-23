@@ -4,7 +4,8 @@ set -e
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 if [[ "${1:-}" == "--help" || "${1:-}" == "-h" ]]; then
   cat <<'HELP'
-用法：bash ~/match_ws/shfiles/start_rrt_mapping.sh
+用法：bash ~/match_ws/shfiles/start_rrt_mapping.sh [live]
+live 仅显示实时三维栅格，不冻结、不保存。
 依次启动雷达、FAST-LIO、FUEL 三维占据地图和 RViz，已有雷达/定位会复用。
 不启动控制器、飞行任务、MAVROS 或录包；保持无人机未解锁。
 从原起飞点附近静置启动，看到“扫描建图已启动”后再缓慢移动补扫。
@@ -13,7 +14,7 @@ Ctrl+C 结束本脚本启动的进程；原来已运行的雷达/定位保留。
 HELP
   exit 0
 fi
-if (( $# )); then echo '不接受参数；查看用法：start_rrt_mapping.sh --help' >&2; exit 2; fi
+if (( $# > 1 )) || [[ -n "${1:-}" && "$1" != live ]]; then echo '仅支持 live 参数；查看用法：start_rrt_mapping.sh --help' >&2; exit 2; fi
 source "${SCRIPT_DIR}/../devel/setup.bash"
 source "${SCRIPT_DIR}/configure_dual_uav_ros_network.sh"
 configure_dual_uav_ros_network uav0
@@ -70,6 +71,12 @@ if ! has_node /UAV0/laserMapping; then
 fi
 wait_topic /UAV0/fast_lio/Odometry
 wait_topic /UAV0/fast_lio/cloud_registered
+if [[ "${1:-}" == live ]]; then
+  echo '仅实时显示最近 0.6 秒的雷达栅格，空白不代表可通行。'
+  start roslaunch rrt_minco_adapter live_voxels.launch
+  wait
+  exit 0
+fi
 start roslaunch rrt_minco_adapter grid_map_view.launch
 wait_topic /UAV0/rrt/fuel/occupancy_all
 wait_topic /UAV0/rrt/voxel_map
