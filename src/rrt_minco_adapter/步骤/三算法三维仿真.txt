@@ -1,0 +1,13 @@
+三算法三维仿真（单终端，仅本机）
+
+bash ~/match_ws/src/rrt_minco_adapter/scripts/run_compare_3d_sim.sh
+
+默认读取 ~/rrt_maps/site.json。需已编译 match_ws、Diff 官方在线工作区与 SUPER 在线工作区。
+起点 (0,0,0.5)，终点 (4,4,0.5)。红线 RRT+MINCO，橙线 Diff，绿线 SUPER。
+球表示当前仿真位置，线表示已走路径。65 秒内距离终点不超过 0.10 m 且速度低于 0.03 m/s 判到达。
+黑块标出首次不满足 RRT 净空或边界的采样线段末端。LIMIT 表示有轨迹未通过在线适配器的保守上界检查。
+等待终端打印 CSV 后查看 ~/.ros/compare_3d/ 下本次目录，Ctrl+C 退出。命令末尾加 rviz:=false 可无界面运行。
+
+使用独立 ROS 端口 14329，无需飞控、雷达、MPC 或实飞启动脚本。
+RRT 直接读取静态体素。Diff 和 SUPER 接收全图点云与各自的模拟里程计，使用各自的建图与重规划。
+各自保持原速度配置，按轨迹理想跟踪，越限轨迹仅用于观察。未模拟视线遮挡、机体动力学或起降。

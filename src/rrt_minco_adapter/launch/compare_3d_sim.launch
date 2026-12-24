@@ -1,0 +1,22 @@
+<launch>
+  <arg name="map_file" default="$(env HOME)/rrt_maps/site.json"/>
+  <arg name="rviz" default="true"/>
+  <group if="$(eval env('ROS_MASTER_URI') == 'http://127.0.0.1:14329')">
+    <include file="$(eval optenv('DIFF_OFFICIAL_BUNDLE', env('HOME')+'/diff_official_bundle')+'/online_ws/native.launch')"/>
+    <node pkg="rrt_minco_adapter" type="super_online.sh" name="super_online_native" required="true">
+      <param name="config_path" value="$(find rrt_minco_adapter)/config/super_online.yaml"/>
+      <remap from="/UAV0/super/native_cmd" to="/sim/super/ignored_cmd"/>
+      <remap from="/tf" to="/sim/super/native_tf"/>
+    </node>
+    <node pkg="rrt_minco_adapter" type="compare_3d_sim.py" name="rrt_online_sim" required="true" output="screen">
+      <param name="map_file" value="$(arg map_file)"/>
+      <param name="rviz" value="$(arg rviz)" type="bool"/>
+      <env name="OPENBLAS_NUM_THREADS" value="1"/>
+      <env name="PYTHONUNBUFFERED" value="1"/>
+    </node>
+    <node if="$(arg rviz)" pkg="tf2_ros" type="static_transform_publisher" name="rrt_sim_origin"
+          args="0 0 0 0 0 0 rrt_sim_map rrt_sim_start"/>
+    <node if="$(arg rviz)" pkg="rviz" type="rviz" name="rrt_online_view" required="true"
+          args="-d $(find rrt_minco_adapter)/config/online_rrt.rviz"/>
+  </group>
+</launch>
