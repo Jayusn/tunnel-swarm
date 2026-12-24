@@ -3,6 +3,8 @@
   <arg name="rviz" default="true"/>
   <group if="$(eval env('ROS_MASTER_URI') == 'http://127.0.0.1:14329')">
     <include file="$(eval optenv('DIFF_OFFICIAL_BUNDLE', env('HOME')+'/diff_official_bundle')+'/online_ws/native.launch')"/>
+    <param name="/diff_online_native/fsm/planning_horizon" value="6.0" type="double"/>
+    <param name="/diff_online_native/manager/planning_horizon" value="6.0" type="double"/>
     <node pkg="rrt_minco_adapter" type="super_online.sh" name="super_online_native" required="true">
       <param name="config_path" value="$(find rrt_minco_adapter)/config/super_online.yaml"/>
       <remap from="/UAV0/super/native_cmd" to="/sim/super/ignored_cmd"/>
