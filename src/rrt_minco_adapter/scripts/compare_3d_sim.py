@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Static map, independent ideal trajectory followers. No flight bridge or controller."""
+"""Static map, independent velocity- and acceleration-limited followers. No flight bridge or controller."""
 import csv
 import json
 import os
@@ -23,7 +23,12 @@ from super_online import polynomial_type, position_segment
 
 START = np.array([0., 0., .5])
 GOAL = np.array([4., 4., .5])
+MAX_SPEED, MAX_ACCEL = .5, .8
 COLORS = {'rrt': (.92, .03, .04), 'diff': (1., .55, .01), 'super': (.02, .7, .12)}
+
+
+def bounded(vector, limit):
+    return vector * (limit / max(limit, np.linalg.norm(vector)))
 
 
 class Track:
@@ -49,10 +54,12 @@ class Track:
     def step(self, now, elapsed, scene):
         if self.status:
             return
-        old = self.p
+        old, prev_v = self.p, self.v
+        dt = elapsed - self.rows[-1][0] if self.rows else 0.
+        ref, velocity = old, np.zeros(3)
         if self.name == 'rrt':
             if self.active is not None:
-                self.p, self.v = map(np.asarray, self.active.sample(elapsed))
+                ref, velocity = map(np.asarray, self.active.sample(elapsed))
         else:
             while not self.inbox.empty():
                 msg = self.inbox.get()
@@ -70,15 +77,27 @@ class Track:
                 self.active, self.pending = self.pending, None
             if self.active:
                 t = (now-self.active.start).to_sec()
-                self.p, self.v = self.active.sample(t), self.active.sample(t, 1)
+                ref, velocity = self.active.sample(t), self.active.sample(t, 1)
+        # Same kinematic follower for all three planners. Use velocity feedforward
+        # and correct tracking error without teleporting to a new polynomial.
+        accel = 0.
+        if dt > 0:
+            error = ref - (old + .5 * (prev_v + velocity) * dt)
+            target = bounded(velocity + 4. * error, MAX_SPEED)
+            dv = bounded(target - prev_v, MAX_ACCEL * dt)
+            next_p = old + (prev_v + .5 * dv) * dt
+            if not scene.free(old, next_p):
+                self.conflict = next_p
+                self.status = 'clearance/bounds failed'
+                rospy.logwarn('%s clearance/bounds at %.2fs %s', self.name, elapsed, next_p)
+                return
+            self.p, self.v = next_p, prev_v + dv
+            accel = np.linalg.norm(dv) / dt
         step = np.linalg.norm(self.p-old)
         self.length += step
         self.max_step = max(self.max_step, step)
-        if self.conflict is None and not scene.free(old, self.p):
-            self.conflict = self.p
-            rospy.logwarn('%s clearance/bounds at %.2fs %s', self.name, elapsed, self.p)
         speed = np.linalg.norm(self.v)
-        self.rows.append((elapsed, *self.p, speed))
+        self.rows.append((elapsed, *self.p, speed, accel))
         if np.linalg.norm(self.p-GOAL) <= .10 and speed < .03 and self.active:
             self.status = 'arrived'
         elif elapsed >= 65 and self.rows and self.length < .001:
@@ -107,7 +126,7 @@ def main():
         raise RuntimeError('Use run_compare_3d_sim.sh')
     rospy.init_node('rrt_online_sim')
     data = json.loads(Path(rospy.get_param('~map_file')).expanduser().read_text())
-    scene = VoxelScene(data)
+    scene = VoxelScene(data, z_max=1.5)
     world = rospy.Publisher('~map', Marker, queue_size=1, latch=True)
     display = rospy.Publisher('~display', MarkerArray, queue_size=1, latch=True)
     world.publish(draw_map(data))
@@ -120,7 +139,7 @@ def main():
     tracks = [Track(name) for name in COLORS]
     rrt, diff = tracks[:2]
     try:
-        rrt.active = plan_trajectory(data, scene=scene, start=START, goal=GOAL, max_speed=.5)
+        rrt.active = plan_trajectory(data, scene=scene, start=START, goal=GOAL, max_speed=MAX_SPEED)
         rrt.count = 1
     except (ValueError, RuntimeError) as exc:
         rospy.logerr('RRT: %s', exc)
@@ -176,7 +195,7 @@ def main():
     for track in tracks:
         with (out/(track.name+'.csv')).open('w') as f:
             writer = csv.writer(f)
-            writer.writerow(['time_s', 'x_m', 'y_m', 'z_m', 'speed_mps'])
+            writer.writerow(['time_s', 'x_m', 'y_m', 'z_m', 'speed_mps', 'accel_mps2'])
             writer.writerows(track.rows)
         rospy.loginfo('%s %s %.2fm %.2fs max_step=%.3fm plans=%d flagged=%d clearance=%s',
                       track.name, track.status, track.length, track.rows[-1][0] if track.rows else 0.,

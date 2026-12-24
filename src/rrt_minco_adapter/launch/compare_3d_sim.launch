@@ -6,7 +6,7 @@
     <param name="/diff_online_native/fsm/planning_horizon" value="6.0" type="double"/>
     <param name="/diff_online_native/manager/planning_horizon" value="6.0" type="double"/>
     <node pkg="rrt_minco_adapter" type="super_online.sh" name="super_online_native" required="true">
-      <param name="config_path" value="$(find rrt_minco_adapter)/config/super_online.yaml"/>
+      <param name="config_path" value="$(env SUPER_SIM_CONFIG)"/>
       <remap from="/UAV0/super/native_cmd" to="/sim/super/ignored_cmd"/>
       <remap from="/tf" to="/sim/super/native_tf"/>
     </node>
