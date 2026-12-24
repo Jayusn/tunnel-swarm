@@ -1,0 +1,30 @@
+Diff 三维在线规划｜地面测试　2026-12-24
+
+保持未解锁，退出旧规划任务和控制器。无需 site.json，不调用 freeze_map。
+起点使用当前定位的 XY，预览高度 0.5 m。目标 (4, 4, 0.5) 相对本次 FAST-LIO 原点。
+
+终端 1　启动雷达、定位、官方 Diff 和 RViz，保持运行
+bash ~/match_ws/shfiles/start_rrt_flight_all.sh diff_ground
+
+终端 2　检查实时输入
+source ~/match_ws/devel/setup.bash
+source ~/match_ws/shfiles/configure_dual_uav_ros_network.sh
+configure_dual_uav_ros_network uav0
+rostopic echo -n 1 /UAV0/diff/ready
+
+看到 data: True 后，在终端 2 执行
+rosservice call /UAV0/rrt/preview "{}"
+rostopic echo /UAV0/rrt/replan_status
+
+观察 RViz 和状态
+READY           当前局部轨迹通过范围和运动限制检查
+PREVIEW ONLY    超限，仅显示，禁止执行
+HOLD            静止轨迹
+BLOCKED         输入中断或轨迹被拒绝
+
+总速度上限 0.5 m/s，垂直速度上限 0.15 m/s，加速度上限 0.8 m/s²。
+预览成功仅表示已接受请求。定时换轨也会增加编号，不能据此判定绕障成功。
+当前只做地面观察。结束时先在终端 2 按 Ctrl+C，再在终端 1 按 Ctrl+C。
+
+首次安装或更新在线参数后才需编译
+bash ~/match_ws/src/rrt_minco_adapter/official_diff/build_online.sh
