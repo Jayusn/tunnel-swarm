@@ -56,8 +56,8 @@ class Mission:
         self.subscribers.extend([
             rospy.Subscriber('/UAV0/mavros/rc/in', RCIn, self.on_rc, queue_size=1),
             rospy.Subscriber('/UAV0/mission/rc_land_active', Bool, self.on_rc_land, queue_size=1)])
-        if rospy.get_param('~diff_online', False):
-            self.subscribers.append(rospy.Subscriber('/UAV0/diff/ready', Bool, self.on_ready))
+        if rospy.get_param('~live_planner', False):
+            self.subscribers.append(rospy.Subscriber('~ready', Bool, self.on_ready))
         else:
             self.subscribers.append(rospy.Subscriber('~scene', String, self.on_scene, queue_size=1))
         if self.online_static:

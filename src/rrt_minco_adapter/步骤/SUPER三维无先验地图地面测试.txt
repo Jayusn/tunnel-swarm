@@ -1,0 +1,45 @@
+SUPER 三维在线规划与录包　2026-12-24
+
+保持未解锁，退出其他规划、控制和 RViz 任务。无需 site.json 或 freeze_map。
+本机已编译。不要在 match_ws 终端 source SUPER 的 setup.bash。
+
+终端 1　启动雷达、FAST-LIO、ROG-Map、SUPER 和 RViz
+bash ~/match_ws/shfiles/start_rrt_flight_all.sh super_ground
+
+终端 2　录包（需要记录时在预览前启动）
+bash ~/match_ws/shfiles/record_rrt_flight.sh super_online
+看到 Recording to 后继续。录包位于 ~/flight_bags/super_online_*.bag。
+
+终端 3　检查输入
+source ~/match_ws/devel/setup.bash
+source ~/match_ws/shfiles/configure_dual_uav_ros_network.sh
+configure_dual_uav_ros_network uav0
+rostopic echo -n 1 /UAV0/super/ready
+rostopic echo -n 1 /UAV0/fast_lio/Odom_high_freq/pose/pose/position
+
+确认 ready 为 True，起点附近的定位 Z 约为 0.5 m，地图和定位稳定。
+规划与建图共用真实定位。若放在地面时 Z 约为 0，应先在地面完成定位初始化，
+再在拆桨、未解锁状态下将机体固定在合适高度的稳固支架上，检查有无遮挡和支架残影。
+目标为本次 UAV0/camera_init 下的 (4, 4, 0.5) m，官方规划器可能吸附到邻近栅格。
+
+终端 3　请求规划并查看状态
+rosservice call /UAV0/rrt/preview "{}"
+rostopic echo /UAV0/rrt/replan_status
+
+READY 表示当前轨迹通过范围与导数检查。PREVIEW ONLY 表示超限，仅供观察。
+HOLD 表示静止段。BLOCKED 表示输入中断或轨迹被拒绝。PLANNING 持续时查终端 1。
+RViz 勾选 SUPER ROG-Map (optional) 并关闭 Live lidar voxels 可单看规划占据图。
+绿线为实际走向，彩色粗线为当前参考轨迹。定时更新编号不代表发生避障。
+结束时先在终端 2 按 Ctrl+C，等待录包写完，再退出终端 3 和终端 1。
+
+维护说明
+首次部署或重新编译才执行
+bash ~/match_ws/src/rrt_minco_adapter/official_super/build_online.sh
+官方源码 ~/SUPER_official 固定提交 2ad3419，独立构建目录 ~/super_online_ws。
+旧的 super 入口仍是定高版本。super_online 为接 MPC 的实验入口，地面测试只用 super_ground。
+官方节点的原生指令只在 /UAV0/super/native_cmd。桥接层使用官方七次位置多项式，
+沿用任务开始时的航向，按 50 Hz 采样。地面模式不发布 /UAV0/planning/pos_cmd。
+内部速度、加速度参考 0.30 m/s、0.75 m/s²。输出检查上限分别为 0.50 m/s、0.80 m/s²，
+垂直速度上限 0.15 m/s，Z 范围 0.4–1.5 m，XY 各为 -2 至 6 m。
+ROG-Map 的虚拟上下界含膨胀补偿，不等于飞行高度限制。未观测区域不能保证畅通。
+实飞接口超限或断流会停止轨迹输出，不能据此推断已安全制动。尚未验证真机闭环和降落。

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Official online Diff PolyTraj -> match_ws mission, RViz and MPC interfaces."""
+"""Official Diff/SUPER online trajectories -> match_ws mission, RViz and MPC interfaces."""
 import copy
 import json
 import math
@@ -22,24 +22,27 @@ sys.path.insert(0, str(Path(rospkg.RosPack().get_path('rrt_minco_adapter'))/'rrt
 from minco_trajectory import basis, bernstein_map, piece_norm_bounds
 
 FRAME = 'UAV0/camera_init'
-DIFF = '/UAV0/diff/'
 TASK = '/UAV0/rrt/'
 
 
 class Curve:
-    def __init__(self, msg, preview=False):
+    def __init__(self, msg, preview=False, degree=5):
         dt = np.asarray(msg.duration, float)
-        if msg.order != 5 or not len(dt) or not np.isfinite(dt).all() or min(dt) <= 0:
-            raise ValueError('Invalid Diff order/durations')
+        if msg.order != degree or not len(dt) or not np.isfinite(dt).all() or min(dt) <= 0:
+            raise ValueError('Invalid polynomial order/durations')
+        self.degree = degree
         self.start = msg.start_time
         self.ends = dt.cumsum()
-        self.coeff = np.stack([np.asarray(c, float).reshape(len(dt), 6)[:, ::-1]
+        self.coeff = np.stack([np.asarray(c, float).reshape(len(dt), degree+1)[:, ::-1]
                                for c in (msg.coef_x, msg.coef_y, msg.coef_z)], axis=2)
-        controls = bernstein_map() @ (self.coeff * dt[:, None, None]**np.arange(6)[None, :, None])
+        transform = bernstein_map() if degree == 5 else np.array([
+            [math.comb(i, k)/math.comb(degree, k) for k in range(degree+1)]
+            for i in range(degree+1)])
+        controls = transform @ (self.coeff * dt[:, None, None]**np.arange(degree+1)[None, :, None])
         if not np.isfinite(controls).all():
-            raise ValueError('Invalid Diff coefficients')
-        v = 5*np.diff(controls, axis=1)/dt[:, None, None]
-        a = 4*np.diff(v, axis=1)/dt[:, None, None]
+            raise ValueError('Invalid polynomial coefficients')
+        v = degree*np.diff(controls, axis=1)/dt[:, None, None]
+        a = (degree-1)*np.diff(v, axis=1)/dt[:, None, None]
         self.limits = [float(piece_norm_bounds(arr).max()) for arr in (v, v[:, :, 2:], a)]
         self.violation = ''
         self.hold = self.limits[0] < 1e-6
@@ -56,22 +59,30 @@ class Curve:
             return np.zeros(3)
         t = min(max(t, 0.), self.ends[-1])
         i = self.ends.searchsorted(t)
-        return basis(t-(self.ends[i-1] if i else 0.), order) @ self.coeff[i]
+        u = t-(self.ends[i-1] if i else 0.)
+        if self.degree == 5:
+            return basis(u, order) @ self.coeff[i]
+        powers = [math.factorial(k)/math.factorial(k-order)*u**(k-order)
+                  for k in range(order, self.degree+1)]
+        return powers @ self.coeff[i, order:]
 
 
 class Bridge:
     def __init__(self):
+        self.super_mode = rospy.get_param('~super_online', False)
+        self.name = 'super' if self.super_mode else 'diff'
+        self.ns = '/UAV0/'+self.name+'/'
         if rospy.get_param('~map_file', ''):
-            raise ValueError('Online Diff requires live inputs only')
+            raise ValueError('Online planning requires live inputs only')
         self.preview = rospy.get_param('~preview_only', True)
         self.lock = RLock()
         self.odom = self.request = self.curve = None
         self.stopped = False
         self.cloud_time = self.beat = rospy.Time()
         self.seq = 0
-        self.goal = rospy.Publisher(DIFF+'goal', PoseStamped, queue_size=1)
-        self.pose = rospy.Publisher(DIFF+'odom', Odometry, queue_size=1)
-        self.ready = rospy.Publisher(DIFF+'ready', Bool, queue_size=1)
+        self.goal = rospy.Publisher(self.ns+'goal', PoseStamped, queue_size=1)
+        self.pose = rospy.Publisher(self.ns+'odom', Odometry, queue_size=1)
+        self.ready = rospy.Publisher(self.ns+'ready', Bool, queue_size=1)
         self.route = rospy.Publisher(TASK+'path', Route, queue_size=1, latch=True)
         self.poly = rospy.Publisher(TASK+'polynomial', String, queue_size=1)
         self.status = rospy.Publisher(TASK+'replan_status', String, queue_size=1, latch=True)
@@ -85,9 +96,29 @@ class Bridge:
         rospy.Subscriber('/UAV0/fast_lio/Odom_high_freq', Odometry, self.position, queue_size=1)
         rospy.Subscriber('/UAV0/fast_lio/cloud_registered', PointCloud2, self.cloud,
                          queue_size=1, buff_size=2**24)
-        rospy.Subscriber(DIFF+'heartbeat', Empty, self.heartbeat, queue_size=1)
-        rospy.Subscriber(DIFF+'trajectory', PolyTraj, self.trajectory, queue_size=1)
+        if self.super_mode:
+            from super_online import polynomial_type, show_occupancy
+            self.occupancy = show_occupancy(FRAME)
+            self.native = rospy.Subscriber(self.ns+'trajectory', polynomial_type(),
+                                           self.super_message, queue_size=20, tcp_nodelay=True)
+        else:
+            rospy.Subscriber(self.ns+'heartbeat', Empty, self.heartbeat, queue_size=1)
+            rospy.Subscriber(self.ns+'trajectory', PolyTraj, self.trajectory, queue_size=1)
         self.timer = rospy.Timer(rospy.Duration(.02), self.tick)
+
+    def super_message(self, msg):
+        from super_online import position_segment
+        with self.lock:
+            if self.stopped or self.request is None or msg.header.stamp < self.request:
+                return
+            self.beat = msg.header.stamp
+            try:
+                segment = position_segment(msg)
+            except ValueError as error:
+                self.fail(str(error))
+                return
+            if segment is not None:
+                self.trajectory(segment)
 
     def phase(self, msg):
         if json.loads(msg.data)['phase'] in ('CANCELLED', 'FAILED', 'LAND_REQUESTED', 'LANDING', 'DONE'):
@@ -111,7 +142,7 @@ class Bridge:
     def position(self, msg):
         if msg.header.frame_id != FRAME:
             return
-        if self.preview:
+        if self.preview and not self.super_mode:
             msg = copy.deepcopy(msg)
             msg.pose.pose.position.z = .5
         with self.lock:
@@ -119,10 +150,16 @@ class Bridge:
         self.pose.publish(msg)
 
     def available(self, now):
+        # SUPER starts its heartbeats only after committing the first trajectory.
+        stamps = [self.cloud_time, self.odom.header.stamp] if self.odom is not None else []
+        if not self.super_mode or (self.curve and now < self.curve.start+rospy.Duration(self.curve.ends[-1])):
+            stamps.append(self.beat)
+        if self.super_mode and not self.native.get_num_connections():
+            return False
         return (not self.stopped and self.odom is not None and self.goal.get_num_connections() > 0
                 and self.pose.get_num_connections() > 0 and
                 all(not t.is_zero() and 0 <= (now-t).to_sec() <= .5
-                    for t in (self.beat, self.cloud_time, self.odom.header.stamp)))
+                    for t in stamps))
 
     def preview_goal(self, _):
         goal = PoseStamped()
@@ -130,7 +167,7 @@ class Bridge:
         goal.pose.position.x, goal.pose.position.y, goal.pose.position.z = 4., 4., .5
         goal.pose.orientation.w = 1.
         ok = self.begin(goal)
-        return TriggerResponse(ok, 'Watch /UAV0/rrt/replan_status' if ok else 'Check /UAV0/diff/ready')
+        return TriggerResponse(ok, 'Watch /UAV0/rrt/replan_status' if ok else 'Check '+self.ns+'ready')
 
     def begin(self, msg):
         with self.lock:
@@ -139,7 +176,7 @@ class Bridge:
             if msg.header.frame_id != FRAME or not self.available(rospy.Time.now()):
                 if not self.preview:
                     self.request = msg.header.stamp
-                    self.fail('Goal frame mismatch or live Diff input unavailable')
+                    self.fail('Goal frame mismatch or live planner input unavailable')
                 return False
             q = self.odom.pose.pose.orientation
             self.yaw = math.atan2(2*(q.w*q.z+q.x*q.y), 1-2*(q.y*q.y+q.z*q.z))
@@ -153,7 +190,7 @@ class Bridge:
         self.curve = None
         self.route.publish(Route())
         self.status.publish('BLOCKED: '+reason)
-        rospy.logerr('Diff online: %s', reason)
+        rospy.logerr('%s online: %s', self.name, reason)
         if not self.preview:
             self.stopped = True
             self.poly.publish(json.dumps(dict(order=0, start_ns=str(self.request.to_nsec()), error=reason)))
@@ -164,15 +201,15 @@ class Bridge:
                     or (self.curve is not None and msg.start_time <= self.curve.start)):
                 return
             try:
-                curve = Curve(msg, preview=self.preview)
+                curve = Curve(msg, preview=self.preview, degree=7 if self.super_mode else 5)
                 if not 0 <= (rospy.Time.now()-curve.start).to_sec() < curve.ends[-1]:
-                    raise ValueError('Expired Diff trajectory')
+                    raise ValueError('Expired polynomial trajectory')
             except ValueError as error:
                 self.fail(str(error))
                 return
             self.seq += 1
             self.curve = curve
-            self.poly.publish(json.dumps(dict(planner='diff_online', dimensions=3, order=5,
+            self.poly.publish(json.dumps(dict(planner=self.name+'_online', dimensions=3, order=msg.order,
                 frame_id=FRAME, start_ns=str(self.request.to_nsec()), yaw=self.yaw,
                 execution_start_ns=str(curve.start.to_nsec()), trajectory_id=self.seq,
                 native_id=msg.traj_id, preview_only=self.preview, violation=curve.violation,
@@ -189,9 +226,9 @@ class Bridge:
             if curve.violation:
                 self.status.publish('PREVIEW ONLY: trajectory=%d %s' % (self.seq, curve.violation))
             elif curve.hold:
-                self.status.publish('HOLD: Diff stationary trajectory')
+                self.status.publish('HOLD: stationary trajectory')
             else:
-                self.status.publish('READY trajectory=%d planner=diff_online' % self.seq)
+                self.status.publish('READY trajectory=%d planner=%s_online' % (self.seq, self.name))
 
     def tick(self, _):
         with self.lock:

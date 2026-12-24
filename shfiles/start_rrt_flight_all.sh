@@ -3,14 +3,15 @@
 set -e
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 if [[ "${1:-}" == "--help" ]]; then
-  echo '用法：bash ~/match_ws/shfiles/start_rrt_flight_all.sh [rrt|rrt3d|rrt3d_ground|rrt3d_online|super|diff|diff_ground|diff_online] [保存地图JSON路径]'
+  echo '用法：bash ~/match_ws/shfiles/start_rrt_flight_all.sh [rrt|rrt3d|rrt3d_ground|rrt3d_online|super|super_ground|super_online|diff|diff_ground|diff_online] [保存地图JSON路径]'
+  echo 'super_ground 和 super_online 使用官方在线 SUPER，无地图文件，分别对应地面预览和实飞实验。'
   echo 'diff_ground 和 diff_online 使用官方在线 Diff，无地图文件，分别对应地面预览和实飞实验。'
   echo 'rrt3d_ground 只进行未解锁感知和地面重规划，无控制器和飞行指令。'
   echo 'rrt3d_online 实验入口，增加静止障碍检测、制动和重规划。两者均需要保存地图。'
   echo 'rrt3d 必须指定已保存的三维地图，仅静态规划。'
-  echo '启动基础链路、所选规划任务、AutoTrans MPC和RViz；提供地图路径时加载旧地图，否则新建FUEL地图。'
+  echo '地面预览不启动 MPC。在线 SUPER 和 Diff 直接使用雷达，不调用 freeze_map。'
   echo '先在地面退出上一轮任务/建图/控制器；已有雷达、定位和MAVROS保留。'
-  echo '扫描后另开终端冻结地图；CH8低位遥控解锁并切入OFFBOARD，升至0.5m后CH8拨高执行任务。'
+  echo '保存地图或 FUEL 模式需另开终端调用 freeze_map。'
   echo '落地解除武装后Ctrl+C结束本脚本启动的节点；复用节点不停止。'
   exit 0
 fi
@@ -19,8 +20,8 @@ map_file="${2:-}"
 online=false
 ground=false
 case "$planner" in
-  diff_ground) ground=true; online=true; planner=diff_online ;;
-  diff_online) online=true ;;
+  diff_ground|super_ground) ground=true; online=true; planner="${planner%_ground}_online" ;;
+  diff_online|super_online) online=true ;;
   rrt3d_ground) ground=true; online=true; planner=rrt3d ;;
   rrt3d_online) online=true; planner=rrt3d ;;
 esac
@@ -43,7 +44,16 @@ if [[ "$planner" == diff_online ]]; then
     exit 2
   fi
 fi
-case "$planner" in rrt|rrt3d|super|diff|diff_online) ;; *) echo '用法：start_rrt_flight_all.sh [rrt|rrt3d|rrt3d_ground|rrt3d_online|super|diff|diff_ground|diff_online] [保存地图JSON路径]' >&2; exit 2 ;; esac
+if [[ "$planner" == super_online ]]; then
+  [[ -z "$map_file" ]] || { echo '在线 SUPER 不使用保存地图' >&2; exit 2; }
+  ws="${SUPER_ONLINE_WS:-$HOME/super_online_ws}"
+  if [[ ! -x "$ws/devel/lib/super_planner/fsm_node" ||
+        "$(cat "$ws/UPSTREAM_COMMIT" 2>/dev/null)" != 2ad3419c127a617c6d7df6925e81a14175a9c096 ]]; then
+    echo '请先执行 bash ~/match_ws/src/rrt_minco_adapter/official_super/build_online.sh' >&2
+    exit 2
+  fi
+fi
+case "$planner" in rrt|rrt3d|super|super_online|diff|diff_online) ;; *) echo '用法：start_rrt_flight_all.sh [rrt|rrt3d|rrt3d_ground|rrt3d_online|super|super_ground|super_online|diff|diff_ground|diff_online] [保存地图JSON路径]' >&2; exit 2 ;; esac
 if [[ "$planner" == diff && ! -x "$HOME/diff_official_bundle/adapter_ws/devel/lib/diff_planner/diff_static_planner" ]]; then
   echo '请先编译官方 Diff：bash ~/match_ws/src/rrt_minco_adapter/official_diff/build.sh' >&2
   exit 2
@@ -103,7 +113,7 @@ wait_topic() {
 nodes="$(timeout 5 rosnode list 2>/dev/null || true)"
 has_node() { [[ $'\n'"${nodes}"$'\n' == *$'\n'"$1"$'\n'* ]]; }
 # 避免旧地图、旧任务或旧控制器被同名新节点替换。
-for node in /diff_online_native /diff_online_bridge /rrt_saved_map /rrt_fuel_map /rrt_cloud_scene /rrt_minco_adapter /rrt_point_to_point_mission /simple_controller /mpc_controller_node /UAV0/landing_setpoint_arbiter /rrt_grid_rviz; do
+for node in /super_online_native /super_online_bridge /diff_online_native /diff_online_bridge /rrt_saved_map /rrt_fuel_map /rrt_cloud_scene /rrt_minco_adapter /rrt_point_to_point_mission /simple_controller /mpc_controller_node /UAV0/landing_setpoint_arbiter /rrt_grid_rviz; do
   if has_node "$node"; then
     echo "请先在地面退出旧入口（仍有${node}），再启动本脚本。" >&2
     exit 1
@@ -117,7 +127,7 @@ if [[ -z "$nodes" ]]; then
   done
   [[ -n "$nodes" ]] || { echo 'ROS master启动失败'; exit 1; }
 fi
-if ! has_node /UAV0/mavros; then
+if ! has_node /UAV0/mavros && ! [[ "$planner" == super_online && "$ground" == true ]]; then
   if "$ground"; then
     start roslaunch cxr_ego_ctrl mavros_uav.launch vehicle_ns:=UAV0
   else
@@ -135,11 +145,11 @@ fi
 wait_topic /UAV0/fast_lio/Odom_high_freq
 wait_topic /UAV0/fast_lio/cloud_registered
 if "$ground"; then
-  wait_topic /UAV0/mavros/state
-  if [[ "$planner" == diff_online ]]; then
-    start roslaunch rrt_minco_adapter point_to_point_mission.launch planner:=diff_online online_static:=true preview_only:=true
+  [[ "$planner" == super_online ]] || wait_topic /UAV0/mavros/state
+  if [[ "$planner" == diff_online || "$planner" == super_online ]]; then
+    start roslaunch rrt_minco_adapter point_to_point_mission.launch planner:="$planner" online_static:=true preview_only:=true
     start roslaunch rrt_minco_adapter live_voxels.launch
-    echo '官方 Diff 地面预览，无控制输出。等待感知就绪后调用 /UAV0/rrt/preview，不用冻结地图。'
+    echo "${planner%_online}_ground 地面预览，无控制输出。等待感知就绪后调用 /UAV0/rrt/preview，不用冻结地图。"
     wait
     exit 0
   fi
@@ -158,10 +168,10 @@ wait_topic /UAV0/mavros/esc_status
 wait_topic /UAV0/mavros/rc/in
 start roslaunch rrt_minco_adapter autotrans_controller.launch
 start rosrun rrt_minco_adapter start_flight.sh planner:="$planner" map_file:="$map_file" online_static:="$online"
-if [[ "$planner" == diff_online ]]; then
+if [[ "$planner" == diff_online || "$planner" == super_online ]]; then
   start roslaunch rrt_minco_adapter live_voxels.launch
-  echo '官方 Diff 无先验地图实验，目标相对本次 FAST-LIO 原点 (4,4,0.5)。不调用 freeze_map。'
-  echo '检查 /UAV0/diff/ready 和 /UAV0/rrt/replan_status。未知空间未保证畅通。'
+  echo "$planner 无先验地图实验，目标相对本次 FAST-LIO 原点 (4,4,0.5)。不调用 freeze_map。"
+  echo "检查 /UAV0/${planner%_online}/ready 和 /UAV0/rrt/replan_status。未知空间未保证畅通。"
   wait
   exit 0
 fi
