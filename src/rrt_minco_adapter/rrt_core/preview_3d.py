@@ -269,13 +269,14 @@ def guided_plan(scene, search, start, goal, seed, fit):
 
 
 def plan_trajectory(data, z_max=1.5, seed=7, start=(0., 0., .5),
-                    online=False, initial_va=None, dynamic=False, scene=None, goal=(4., 4., .5)):
+                    online=False, initial_va=None, dynamic=False, scene=None, goal=(4., 4., .5),
+                    *, max_speed=.2):
     if scene is None:
         scene = VoxelScene(data, z_max)
     # Leave interpolation room around the polyline. Check the actual curve separately.
     search = scene.padded(.035)
     def fit(route, stats):
-        guide = build_trajectory(route, scene, speed=.2, acceleration=.8,
+        guide = build_trajectory(route, scene, speed=max_speed, acceleration=.8,
                                  position_length_weight=1., position_speed_weight=1.,
                                  time_optimization=not online, pair_search=not online)
         if initial_va is not None:

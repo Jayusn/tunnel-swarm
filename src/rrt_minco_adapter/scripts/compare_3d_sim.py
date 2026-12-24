@@ -120,7 +120,7 @@ def main():
     tracks = [Track(name) for name in COLORS]
     rrt, diff = tracks[:2]
     try:
-        rrt.active = plan_trajectory(data, scene=scene, start=START, goal=GOAL)
+        rrt.active = plan_trajectory(data, scene=scene, start=START, goal=GOAL, max_speed=.5)
         rrt.count = 1
     except (ValueError, RuntimeError) as exc:
         rospy.logerr('RRT: %s', exc)
