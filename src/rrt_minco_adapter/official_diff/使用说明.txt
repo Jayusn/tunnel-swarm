@@ -87,3 +87,37 @@ CH8高位允许任务从真实里程计位置重新规划并跟踪，XY须距名
 需要提前降落：CH10从低位拨到高位；紧急情况使用已经验证的遥控接管方式，不要靠关闭终端处理。
 7. 落地解除武装后，录包终端Ctrl+C并等待保存，再退出规划和启动终端。
 说明：当前只完成离线规划与接口验证，不能据此宣称Diff实飞已经验证通过。
+
+2026-12-24　官方 Diff 三维在线模式（无先验地图）
+独立构建使用同一固定提交的原始源码，目录 ~/diff_official_bundle/online_ws。
+首次安装或更新参数后执行
+bash ~/match_ws/src/rrt_minco_adapter/official_diff/build_online.sh
+
+地面观察（保持未解锁）
+终端 1
+bash ~/match_ws/shfiles/start_rrt_flight_all.sh diff_ground
+
+终端 2
+source ~/match_ws/devel/setup.bash
+source ~/match_ws/shfiles/configure_dual_uav_ros_network.sh
+configure_dual_uav_ros_network uav0
+rostopic echo -n 1 /UAV0/diff/ready
+确认 data 为 True 后执行
+rosservice call /UAV0/rrt/preview "{}"
+rostopic echo /UAV0/rrt/replan_status
+
+无需 site.json 和 freeze_map。目标 (4,4,0.5) 相对本次 FAST-LIO 的 UAV0/camera_init。
+地面预览只把规划起点高度模拟为 0.5 m，建图仍用真实雷达位置。RViz 显示局部参考段，
+机体静止时官方状态机也会按时间推进，不能据此判断闭环跟踪或到达终点。
+READY 表示当前段通过运动与范围检查。PREVIEW ONLY 表示超限，仅供观察。
+HOLD 表示静止段。BLOCKED 表示输出中断或拒绝。换轨次数包括定时更新，不能当作避障次数。
+
+实验入口 diff_online 复用任务、遥控器和 AutoTrans MPC，禁止传入保存地图。
+实飞入口超限时停止该轮轨迹输出，不自动恢复，不等于已实现安全制动或降落。
+官方局部地图没有将全部未知区域视为障碍。尚未验证断流、接管、闭环跟踪和真实避障，当前限地面验证。
+官方代码负责实时射线更新、状态机和五次多项式重规划。适配层负责话题、轨迹检查、固定航向及 50 Hz 采样。
+参数见 official_diff/online_launch.py。速度参数 0.5 m/s，垂直上限 0.15 m/s，加速度上限 0.8 m/s²，
+地图分辨率 0.1 m，膨胀参数 0.3 m，高度 0.4–1.5 m，XY 各为 -2 至 6 m。
+局部规划距离 3.5 m，分段参考长度 1 m，可行性权重 1000000，不自动修改终点。
+用 Bernstein 控制点包络检查位置和导数上界，可能保守。未修改上游规划源码。
+官方雷达示例参数并非全部照搬。现有 RRT 使用保存地图和 0.2 m/s，结果仅用于不同系统配置比较。

@@ -14,7 +14,16 @@
   <arg name="start_stable_seconds" default="0.0"/>
   <arg name="goal_hover_seconds" default="0.0"/>
   <arg name="command_topic" default="$(eval '/UAV0/rrt/map_pos_cmd' if arg('map_file') else '/UAV0/planning/pos_cmd')"/>
-  <include file="$(find rrt_minco_adapter)/launch/real_cloud.launch">
+  <arg name="diff_online" value="$(eval arg('planner') == 'diff_online')"/>
+  <group if="$(arg diff_online)">
+    <include file="$(eval optenv('DIFF_OFFICIAL_BUNDLE', env('HOME')+'/diff_official_bundle')+'/online_ws/native.launch')"/>
+    <node pkg="rrt_minco_adapter" type="diff_online.py" name="diff_online_bridge" output="screen" required="true">
+      <param name="preview_only" value="$(arg preview_only)"/>
+      <param name="map_file" value="$(arg map_file)" type="str"/>
+      <remap from="~command" to="$(arg command_topic)"/>
+    </node>
+  </group>
+  <include unless="$(arg diff_online)" file="$(find rrt_minco_adapter)/launch/real_cloud.launch">
     <arg name="online_static" value="$(arg online_static)"/>
     <arg name="preview_only" value="$(arg preview_only)"/>
     <arg name="planner" value="$(arg planner)"/>
@@ -26,7 +35,8 @@
   </include>
   <node unless="$(arg preview_only)" pkg="rrt_minco_adapter" type="point_to_point_mission.py"
         name="rrt_point_to_point_mission" output="screen">
-    <param name="online_static" value="$(arg online_static)"/>
+    <param name="online_static" value="$(eval arg('online_static') or arg('diff_online'))"/>
+    <param name="diff_online" value="$(arg diff_online)"/>
     <rosparam param="start">[0.0, 0.0, 0.5]</rosparam>
     <rosparam param="goal">[4.0, 4.0, 0.5]</rosparam>
     <param name="require_mpc_rc" value="$(arg require_mpc_rc)"/>

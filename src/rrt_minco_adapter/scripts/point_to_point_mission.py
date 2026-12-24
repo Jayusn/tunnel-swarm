@@ -52,11 +52,14 @@ class Mission:
             rospy.Subscriber('~odom', Odometry, self.on_odom, queue_size=1),
             rospy.Subscriber('~state', State, self.on_state, queue_size=1),
             rospy.Subscriber('~extended_state', ExtendedState, self.on_extended, queue_size=1),
-            rospy.Subscriber('~scene', String, self.on_scene, queue_size=1),
             rospy.Subscriber('~polynomial', String, self.on_result, queue_size=1)]
         self.subscribers.extend([
             rospy.Subscriber('/UAV0/mavros/rc/in', RCIn, self.on_rc, queue_size=1),
             rospy.Subscriber('/UAV0/mission/rc_land_active', Bool, self.on_rc_land, queue_size=1)])
+        if rospy.get_param('~diff_online', False):
+            self.subscribers.append(rospy.Subscriber('/UAV0/diff/ready', Bool, self.on_ready))
+        else:
+            self.subscribers.append(rospy.Subscriber('~scene', String, self.on_scene, queue_size=1))
         if self.online_static:
             self.subscribers.append(rospy.Subscriber('/UAV0/rrt/replan_status', String, self.on_replan))
         self.timer = rospy.Timer(rospy.Duration(.05), self.tick)
@@ -96,6 +99,10 @@ class Mission:
     def on_extended(self, msg):
         with self.lock:
             self.extended, self.extended_received = msg, rospy.Time.now()
+
+    def on_ready(self, msg):
+        with self.lock:
+            self.map_ready = msg.data
 
     def on_scene(self, msg):
         try:

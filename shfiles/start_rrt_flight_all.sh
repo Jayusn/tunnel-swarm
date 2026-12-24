@@ -3,7 +3,8 @@
 set -e
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 if [[ "${1:-}" == "--help" ]]; then
-  echo '用法：bash ~/match_ws/shfiles/start_rrt_flight_all.sh [rrt|rrt3d|rrt3d_ground|rrt3d_online|super|diff] [保存地图JSON路径]'
+  echo '用法：bash ~/match_ws/shfiles/start_rrt_flight_all.sh [rrt|rrt3d|rrt3d_ground|rrt3d_online|super|diff|diff_ground|diff_online] [保存地图JSON路径]'
+  echo 'diff_ground 和 diff_online 使用官方在线 Diff，无地图文件，分别对应地面预览和实飞实验。'
   echo 'rrt3d_ground 只进行未解锁感知和地面重规划，无控制器和飞行指令。'
   echo 'rrt3d_online 实验入口，增加静止障碍检测、制动和重规划。两者均需要保存地图。'
   echo 'rrt3d 必须指定已保存的三维地图，仅静态规划。'
@@ -18,6 +19,8 @@ map_file="${2:-}"
 online=false
 ground=false
 case "$planner" in
+  diff_ground) ground=true; online=true; planner=diff_online ;;
+  diff_online) online=true ;;
   rrt3d_ground) ground=true; online=true; planner=rrt3d ;;
   rrt3d_online) online=true; planner=rrt3d ;;
 esac
@@ -31,7 +34,16 @@ if [[ "$planner" == rrt3d && -z "$map_file" ]]; then
   echo 'rrt3d 需要指定已保存的三维地图 JSON' >&2
   exit 2
 fi
-case "$planner" in rrt|rrt3d|super|diff) ;; *) echo '用法：start_rrt_flight_all.sh [rrt|rrt3d|rrt3d_ground|rrt3d_online|super|diff] [保存地图JSON路径]' >&2; exit 2 ;; esac
+if [[ "$planner" == diff_online ]]; then
+  [[ -z "$map_file" ]] || { echo '在线 Diff 不使用保存地图' >&2; exit 2; }
+  ws="${DIFF_OFFICIAL_BUNDLE:-$HOME/diff_official_bundle}/online_ws"
+  if [[ ! -x "$ws/devel/lib/diff_planner/diff_planner_node" || ! -s "$ws/native.launch" ||
+        "$(cat "$ws/UPSTREAM_COMMIT" 2>/dev/null)" != 5f8551203426b371c22de55e5961d04cf7639c60 ]]; then
+    echo '请先执行 bash ~/match_ws/src/rrt_minco_adapter/official_diff/build_online.sh' >&2
+    exit 2
+  fi
+fi
+case "$planner" in rrt|rrt3d|super|diff|diff_online) ;; *) echo '用法：start_rrt_flight_all.sh [rrt|rrt3d|rrt3d_ground|rrt3d_online|super|diff|diff_ground|diff_online] [保存地图JSON路径]' >&2; exit 2 ;; esac
 if [[ "$planner" == diff && ! -x "$HOME/diff_official_bundle/adapter_ws/devel/lib/diff_planner/diff_static_planner" ]]; then
   echo '请先编译官方 Diff：bash ~/match_ws/src/rrt_minco_adapter/official_diff/build.sh' >&2
   exit 2
@@ -91,7 +103,7 @@ wait_topic() {
 nodes="$(timeout 5 rosnode list 2>/dev/null || true)"
 has_node() { [[ $'\n'"${nodes}"$'\n' == *$'\n'"$1"$'\n'* ]]; }
 # 避免旧地图、旧任务或旧控制器被同名新节点替换。
-for node in /rrt_saved_map /rrt_fuel_map /rrt_cloud_scene /rrt_minco_adapter /rrt_point_to_point_mission /simple_controller /mpc_controller_node /UAV0/landing_setpoint_arbiter /rrt_grid_rviz; do
+for node in /diff_online_native /diff_online_bridge /rrt_saved_map /rrt_fuel_map /rrt_cloud_scene /rrt_minco_adapter /rrt_point_to_point_mission /simple_controller /mpc_controller_node /UAV0/landing_setpoint_arbiter /rrt_grid_rviz; do
   if has_node "$node"; then
     echo "请先在地面退出旧入口（仍有${node}），再启动本脚本。" >&2
     exit 1
@@ -124,6 +136,13 @@ wait_topic /UAV0/fast_lio/Odom_high_freq
 wait_topic /UAV0/fast_lio/cloud_registered
 if "$ground"; then
   wait_topic /UAV0/mavros/state
+  if [[ "$planner" == diff_online ]]; then
+    start roslaunch rrt_minco_adapter point_to_point_mission.launch planner:=diff_online online_static:=true preview_only:=true
+    start roslaunch rrt_minco_adapter live_voxels.launch
+    echo '官方 Diff 地面预览，无控制输出。等待感知就绪后调用 /UAV0/rrt/preview，不用冻结地图。'
+    wait
+    exit 0
+  fi
   start roslaunch rrt_minco_adapter point_to_point_mission.launch planner:=rrt3d map_file:="$map_file" online_static:=true preview_only:=true
   start roslaunch rrt_minco_adapter live_voxels.launch saved_map:=true
   echo '仅地面预览，保持未解锁。先调用 /UAV0/rrt/freeze_map，配准后等待点云，再调用 /UAV0/rrt/preview。'
@@ -139,6 +158,13 @@ wait_topic /UAV0/mavros/esc_status
 wait_topic /UAV0/mavros/rc/in
 start roslaunch rrt_minco_adapter autotrans_controller.launch
 start rosrun rrt_minco_adapter start_flight.sh planner:="$planner" map_file:="$map_file" online_static:="$online"
+if [[ "$planner" == diff_online ]]; then
+  start roslaunch rrt_minco_adapter live_voxels.launch
+  echo '官方 Diff 无先验地图实验，目标相对本次 FAST-LIO 原点 (4,4,0.5)。不调用 freeze_map。'
+  echo '检查 /UAV0/diff/ready 和 /UAV0/rrt/replan_status。未知空间未保证畅通。'
+  wait
+  exit 0
+fi
 if [[ "$planner" == rrt3d ]]; then
   start roslaunch rrt_minco_adapter live_voxels.launch saved_map:=true
   if "$online"; then
