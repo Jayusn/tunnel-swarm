@@ -12,7 +12,7 @@ import rospy
 from visualization_msgs.msg import Marker, MarkerArray
 from online_rrt_sim import draw_map, marker, line
 from predictive_rrt import Experiment, positions
-from predictive_world import DT, CASES, observations, orbit
+from predictive_world import DT, CASES, observations, orbit, ORBITS, swing
 from predictive_eval import Log, batch
 from preview_3d import VoxelScene, plan_trajectory
 
@@ -60,15 +60,22 @@ def view(sim, case, log):
     for i,(dx,dy) in enumerate(((1,1),(1,-1),(-1,1),(-1,-1))):
         items.append(marker(11+i,Marker.CYLINDER,pos+[.11*dx,.11*dy,.07],
                             (.15,.15,.035),(.04,.45,.95,1.)))
-    if case == 'circle':
+    if case in ('circle','circles'):
         # Ground truth is available to the viewer only.
-        items.append(line(19, [orbit(t) for t in np.linspace(0.,10.,121)], .018, (.75,.14,.14)))
+        for key in sim.tracks:
+            times = np.linspace(0.,abs(ORBITS[key][4]),121)
+            items.append(line(30+key, [orbit(t,key) for t in times], .018, (.75,.14,.14)))
     for key,obj in sim.tracks.items():
         n = 100*(key+1)
+        if hasattr(obj,'pivot'):
+            items.append(line(n+40, [obj.pivot,obj.path[0]], .02, (.06,.09,.17)))
+            items.append(marker(n+41,Marker.CUBE,obj.pivot,(.10,)*3,(.1,.14,.23,1.)))
+            arc = [swing(t,key) for t in np.linspace(0.,2.5,70)]
+            items.append(line(n+42,arc,.012,(.8,.27,.22)))
         shape = Marker.SPHERE if obj.sphere else Marker.CUBE
         items.append(marker(n,shape,obj.path[0],obj.size,(*RED,.95)))
-        items.append(dashed(n+1,obj.path,GOLD,.035))
-        for j in range(5,len(obj.path),5):
+        items.append(dashed(n+1,obj.path[:11] if hasattr(obj,"pivot") else obj.path,GOLD,.035))
+        for j in range(5,min(len(obj.path), 11 if hasattr(obj,"pivot") else 31),5):
             items.append(marker(n+j,shape,obj.path[j],obj.size,(*GOLD,.25)))
             items.append(marker(n+j+1,shape,obj.path[j],obj.size+2*obj.sigma[j],(1.,.4,.0,.09)))
     label = marker(20,Marker.TEXT_VIEW_FACING,(-1.1,2.,2.45),(0.,0.,.145),(.02,.04,.14,1.))

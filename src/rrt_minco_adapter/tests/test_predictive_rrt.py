@@ -7,7 +7,7 @@ import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]/'rrt_core'))
 from predictive_rrt import Tracker, Experiment, conflicts, fit, score_route, solve, needs_refinement, rolling_window
-from predictive_world import observations, orbit, DT
+from predictive_world import observations, orbit, swing, DT, SWINGS
 from preview_3d import VoxelScene, plan_trajectory
 
 
@@ -35,6 +35,31 @@ class PredictiveTests(unittest.TestCase):
                 self.assertEqual(obj.model,'CT')
                 np.testing.assert_allclose(obj.path[-1],orbit((i+30)*DT),atol=1e-8)
         np.testing.assert_allclose(obj.path[0],orbit(0.),atol=1e-9)
+
+    def test_three_ball_scenes(self):
+        for case,model,motion in [('circles','CT',orbit),('pendulum','PEND',swing)]:
+            trackers = [Tracker() for _ in range(3)]
+            for i,frame in enumerate(observations(case,42)):
+                self.assertEqual(set(frame),{0,1,2})
+                for key,ball in frame.items():
+                    track = trackers[key].update(ball,30)
+                    if case=='pendulum':
+                        length = np.linalg.norm(track.path-track.pivot,axis=1)
+                        np.testing.assert_allclose(length, SWINGS[key][1], atol=1e-9)
+                    if i >= 10:
+                        self.assertEqual(track.model,model)
+                        np.testing.assert_allclose(track.path[-1],motion((i+30)*DT,key),atol=.002)
+                if i==60:
+                    break
+
+    def test_rope_blocks_passage_above_ball(self):
+        tr = SimpleNamespace(times=[0,1], total_time=1., durations=np.ones(1),
+                             coefficients=np.zeros((1,6,3)))
+        ball = SimpleNamespace(path=np.array([[0.,0.,-.6],[0.,0.,-.6]]),
+                               sphere=True, size=np.array([.24]*3), sigma=np.zeros(2))
+        self.assertFalse(conflicts(tr,0.,{0:ball}))
+        ball.pivot = np.array([0.,0.,.5])
+        self.assertEqual(conflicts(tr,0.,{0:ball}),[(0.,0)])
 
     def test_sphere_sweep_and_corner_clearance(self):
         tr = SimpleNamespace(times=[0,1], total_time=1., durations=np.ones(1),

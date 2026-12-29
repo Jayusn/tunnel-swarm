@@ -4,8 +4,8 @@ import json
 
 import numpy as np
 from online_sim import Simulation
-from predictive_world import DT, CASES, observations
-from predictive_rrt import Experiment, HALF, sphere_gap
+from predictive_world import DT, CASES, observations, Pendulum
+from predictive_rrt import Experiment, HALF, sphere_gap, tether_box
 from preview_3d import VoxelScene, plan_trajectory
 
 
@@ -34,7 +34,11 @@ class Log:
                      tree.query(p,p=np.inf)[0]+np.ptp(HALF)+1e-9)
         near = sim.scene.points[tree.query_ball_point(p, radius, p=np.inf)]
         delta = abs(near-p)-r
-        for key,(center,size) in frame.items():
+        for key, observation in frame.items():
+            center, size = observation[:2]
+            if isinstance(observation, Pendulum):
+                mid, half = tether_box(np.asarray(center), np.asarray(observation.pivot))
+                delta = np.vstack((delta, abs(p-mid)-half))
             self.truth[sim.tick,key] = center
             obj = sim.tracks[key]
             if obj.sphere:
@@ -90,7 +94,15 @@ def baseline(old, case, seed):
     # same sensor sequence, never the predictive planner's decisions.
     old.reset()
     frames = observations(case, seed)
-    old.frame = lambda tick: next(frames)
+    def legacy_frame(tick):
+        frame = next(frames)
+        for key, obs in list(frame.items()):
+            if isinstance(obs, Pendulum):
+                mid, half = tether_box(np.asarray(obs.center), np.asarray(obs.pivot))
+                frame[key] = (obs.center, obs.size)
+                frame[key+100] = (mid.tolist(), (2*half).tolist())
+        return frame
+    old.frame = legacy_frame
     for _ in range(650):
         old.advance()
         if old.pending:

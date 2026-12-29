@@ -2,17 +2,40 @@
 from collections import namedtuple
 
 import numpy as np
+from scipy.special import ellipj
 
 CASES = ('clear', 'crossing', 'opposite', 'accelerate', 'stop', 'turn', 'leave',
-         'offset', 'multi', 'successive', 'random', 'blocked', 'circle')
+         'offset', 'multi', 'successive', 'random', 'blocked', 'circle', 'circles', 'pendulum')
 DT = .1
 # Keep the (centre, bounding dimensions) interface for the legacy box planner.
 Sphere = namedtuple('Sphere', 'center size')
 
 
-def orbit(t):
-    angle = 1.2 + 2*np.pi*(t-6.)/10.
-    return [1.6+.75*np.cos(angle), .95+.75*np.sin(angle), 1.05]
+Pendulum = namedtuple('Pendulum', 'center size pivot')
+# x, y, z, radius, signed period, angle at reference time, reference time
+ORBITS = ((1.6,.95,1.05,.75,10.,1.2,6.),
+          (.17,1.1,.75,.65,-9.,-.55,3.),
+          (3.28,3.28,1.,.68,-11.,-2.2,9.))
+# Fixed pivot, rope length, maximum angle, time of a downward vertical crossing.
+SWINGS = (((1.17,1.03,2.17),1.10,.54,4.),
+          ((2.23,1.97,2.42),1.20,.48,7.),
+          ((3.17,3.02,2.15),1.05,.55,10.))
+
+
+def orbit(t, key=0):
+    x,y,z,r,period,phase,t0 = ORBITS[key]
+    angle = phase + 2*np.pi*(t-t0)/period
+    return [x+r*np.cos(angle), y+r*np.sin(angle), z]
+
+
+def swing(t, key):
+    # Exact undamped planar pendulum, theta'' = -(g/L) sin(theta).
+    pivot,length,amplitude,t0 = SWINGS[key]
+    k = np.sin(amplitude/2)
+    sn = ellipj(np.sqrt(9.81/length)*(t-t0), k*k)[0]
+    angle = 2*np.arcsin(k*sn)
+    offset = length*np.sin(angle)/np.sqrt(2)
+    return [pivot[0]+offset, pivot[1]-offset, pivot[2]-length*np.cos(angle)]
 
 
 def observations(case, seed):
@@ -27,8 +50,12 @@ def observations(case, seed):
     for tick in range(651):
         t = tick*DT
         xy = centre + velocity*(t-5.1)
-        if case == 'circle':
-            yield {0: Sphere(orbit(t), [.24]*3)}
+        if case in ('circle','circles'):
+            yield {i: Sphere(orbit(t,i), [.24]*3)
+                   for i in range(1 if case == 'circle' else len(ORBITS))}
+            continue
+        if case == 'pendulum':
+            yield {i: Pendulum(swing(t,i), [.24]*3, spec[0]) for i,spec in enumerate(SWINGS)}
             continue
         if case == 'clear':
             yield {}

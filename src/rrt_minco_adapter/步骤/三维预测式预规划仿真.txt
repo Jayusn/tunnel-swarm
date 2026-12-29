@@ -4,7 +4,19 @@
 横穿，观察提前计算、延迟切换和减速错峰
 bash ~/match_ws/src/rrt_minco_adapter/scripts/run_predictive_rrt_sim.sh crossing
 
-圆周运动小球，观察转弯预测和避障
+三个绳系摆球，推荐先用半速观察
+bash ~/match_ws/src/rrt_minco_adapter/scripts/run_predictive_rrt_sim.sh pendulum playback:=0.5
+
+三个圆周运动小球
+bash ~/match_ws/src/rrt_minco_adapter/scripts/run_predictive_rrt_sim.sh circles
+
+两组小球直径均为 0.24 m。circles 里三球的周期分别为 10、9、11 秒，第一球逆时针，另两球顺时针。
+pendulum 里深色方块是固定悬点，绳长依次为 1.10、1.20、1.05 m。红球按无阻尼单摆沿圆弧往复。
+仿真提供球心、直径及悬点，PEND 用历史观测估计摆动。绳子按直径 2 cm 的外接长方体保守检查。
+细红线表示运动轨迹，摆球只显示未来 1 秒的黄色预测以减少重叠，默认规划预测窗口仍为 3 秒。
+去掉 playback:=0.5 可恢复正常速度。换场景前按 Ctrl+C。
+
+回到单球圆周运动，观察转弯预测和避障
 bash ~/match_ws/src/rrt_minco_adapter/scripts/run_predictive_rrt_sim.sh circle
 
 红球直径 0.24 m，以 (1.60, 0.95, 1.05) m 为圆心，水平逆时针运动，半径 0.75 m，10 秒一圈。
@@ -68,7 +80,7 @@ SWITCHING 的 ranking 为复核后的排序。若只剩一类可行路线，仍�
 从 (0,0,0.5) 到 (4,4,0.5)，XY 各为 -2 至 6 m，Z 为 0.4 至 1.5 m。
 速度上限 0.5 m/s，垂直速度上限 0.15 m/s，加速度上限 0.8 m/s²。
 机体中心到障碍表面按各轴膨胀，水平 0.30 m，垂直 0.225 m。
-每 0.1 s 收到当前障碍物 ID、中心和尺寸。根据观测误差选择匀速、匀加速或转弯模型。
+每 0.1 s 收到当前障碍物 ID、中心和尺寸。除绳系球外，根据观测误差选择匀速、匀加速或转弯模型。
 预测窗口可用 horizon:=3.0 设置，范围 1 至 3 s。仿真按轨迹运动，不模拟雷达漏检或飞控跟踪误差。
 
 结果

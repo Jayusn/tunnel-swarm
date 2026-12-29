@@ -10,7 +10,7 @@ from local_repair import peak_curvature
 from local_rrt_core import plan
 from moving_minco import MovingTrajectory, splice
 from preview_3d import channel_sampler, plan_trajectory
-from predictive_world import DT, Sphere
+from predictive_world import DT, Sphere, Pendulum
 
 SPEED, ACC = .5, .8
 WINDOW_M, GUIDE_M = 2., .8
@@ -24,6 +24,36 @@ def positions(tr, times):
     return np.einsum('ij,ijk->ik', u[:, None]**np.arange(6), tr.coefficients[idx])
 
 
+def predict_swing(history, pivot, steps):
+    # Infer the swing plane, length, angle and angular speed from observations.
+    relative = np.asarray(history)-pivot
+    length = np.linalg.norm(relative[-1])
+    horizontal = relative[:, :2]
+    axis = horizontal[np.argmax(np.linalg.norm(horizontal,axis=1))]
+    axis = axis/max(np.linalg.norm(axis),1e-12)
+    angle = np.arctan2(horizontal@axis, -relative[:,2])
+    theta = angle[-1]
+    g = 9.81/length
+    omega = 0.
+    if len(angle) >= 2:
+        # Correct the secant velocity for the acceleration over the last frame.
+        omega = ((theta-angle[-2])/DT-.5*DT*g*np.sin(theta))/(1.-g*np.cos(theta)*DT**2/6)
+    angles = [theta]
+    h = DT/5
+    for _ in range(steps):
+        for _ in range(5):
+            omega -= .5*h*g*np.sin(theta)
+            theta += h*omega
+            omega -= .5*h*g*np.sin(theta)
+        angles.append(theta)
+    return pivot+length*np.c_[np.sin(angles)[:,None]*axis, -np.cos(angles)]
+
+
+def tether_box(center, pivot):
+    # Conservative enclosure of the entire 2 cm thick rope at each frame.
+    return (center+pivot)*.5, abs(center-pivot)*.5+.01
+
+
 class Tracker:
     def __init__(self):
         self.history = deque(maxlen=7)
@@ -31,12 +61,18 @@ class Tracker:
         self.next = None
 
     def update(self, box, steps):
-        p, size = map(np.asarray, box)
+        p, size = map(np.asarray, box[:2])
         if self.next is not None and len(self.history) >= 2:
             self.errors = .45*self.errors+.55*np.linalg.norm(p-self.next, axis=1)
         self.history.append(p)
         v = np.diff(self.history, axis=0)/DT
         vel = v[-1] if len(v) else np.zeros(3)
+        if isinstance(box, Pendulum):
+            pivot = np.asarray(box.pivot)
+            path = predict_swing(self.history, pivot, steps)
+            padding = .02*DT*np.arange(steps+1)
+            return SimpleNamespace(path=path, size=size, sigma=padding, model='PEND',
+                                   v=vel, samples=len(v)+1, sphere=True, pivot=pivot)
         acc = np.zeros(3)
         omega = 0.
         if len(v) >= 3:
@@ -92,6 +128,17 @@ def sphere_entry(p, delta, radius):
     return None
 
 
+def box_hits(rel, h):
+    delta = np.diff(rel, axis=0)
+    still = abs(delta) < 1e-12
+    a = (-h-rel[:-1])/np.where(still, 1., delta)
+    b = (h-rel[:-1])/np.where(still, 1., delta)
+    enter = np.maximum(0., np.where(still, -np.inf, np.minimum(a,b)).max(axis=1))
+    leave = np.minimum(1., np.where(still, np.inf, np.maximum(a,b)).min(axis=1))
+    hit = np.flatnonzero((enter <= leave) & ~np.any(still & (abs(rel[:-1]) > h), axis=1))
+    return hit, enter, delta
+
+
 def conflicts(tr, start, tracks, delay=0, count=None):
     """Intersect relative chords with inflated boxes, including between samples.
     For bounded acceleration the deviation from a chord is <= a*dt^2/8.
@@ -106,13 +153,13 @@ def conflicts(tr, start, tracks, delay=0, count=None):
             continue
         rel = positions(tr, start+DT*np.arange(len(path)))-path
         h = HALF+obj.size/2+ACC*DT**2/8+obj.sigma[delay+1:delay+len(path), None]
-        delta = np.diff(rel, axis=0)
-        still = abs(delta) < 1e-12
-        a = (-h-rel[:-1])/np.where(still, 1., delta)
-        b = (h-rel[:-1])/np.where(still, 1., delta)
-        enter = np.maximum(0., np.where(still, -np.inf, np.minimum(a,b)).max(axis=1))
-        leave = np.minimum(1., np.where(still, np.inf, np.maximum(a,b)).min(axis=1))
-        hit = np.flatnonzero((enter <= leave) & ~np.any(still & (abs(rel[:-1]) > h), axis=1))
+        hit, enter, delta = box_hits(rel, h)
+        if hasattr(obj,'pivot'):
+            center, half = tether_box(path, obj.pivot)
+            extent = np.maximum(half[:-1],half[1:])+h-obj.size/2
+            ids, entry, _ = box_hits(rel+path-center, extent)
+            if len(ids):
+                result.append(((ids[0]+entry[ids[0]])*DT, key))
         if getattr(obj, 'sphere', False):
             # The bounding box above is only a broad-phase filter.
             for j in hit:
@@ -220,7 +267,18 @@ def dynamic_risk(curve, tracks, delay):
             gap = sphere_gap(relative, HALF, obj.size[0]/2)-obj.sigma[delay:]
         else:
             gap = (abs(relative)-obj.size/2-HALF).max(axis=1)-obj.sigma[delay:]
+        if hasattr(obj,'pivot'):
+            center, half = tether_box(future, obj.pivot)
+            rope_gap = (abs(relative+future-center)-half-HALF).max(axis=1)-obj.sigma[delay:]
+            gap = np.minimum(gap, rope_gap)
         hazard = max(hazard, proximity(gap))
+        # A swinging ball repeatedly revisits the same opening. Penalize
+        # delaying passage into its observed sweep beyond this forecast.
+        if hasattr(obj,'pivot') and curve.total_time > (len(future)-1)*DT:
+            later = positions(curve, np.linspace((len(future)-1)*DT, curve.total_time, 48))
+            separation = abs(later[:,None]-future)-HALF-obj.size/2
+            if np.min(separation.max(axis=2)) < 0.:
+                hazard = max(hazard, 2.)
         # A nearly stationary obstacle can remain across the path just beyond
         # the prediction window. Penalize postponing the same crossing.
         if np.linalg.norm(obj.v) < .05 and curve.total_time > (len(future)-1)*DT:
@@ -321,6 +379,9 @@ def solve(tr, join, scene, tracks, key, hit, delay, seed, clearance_tree):
     # A short encounter snapshot guides each spatial search. Approval uses
     # all predicted tracks over time, never a union of their entire sweeps.
     local = scene.with_box((obj.path[aim], obj.size)).padded(.015)
+    if hasattr(obj,'pivot'):
+        center, half = tether_box(obj.path[aim], obj.pivot)
+        local = local.with_box((center, 2*half))
     # When the next rejoin knot is the destination the spatial searches coincide.
     targets = [(True, destination)]
     if idx < len(tr.times)-1:
