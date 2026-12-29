@@ -7,7 +7,7 @@ import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]/'rrt_core'))
 from predictive_rrt import Tracker, Experiment, conflicts, fit, score_route, solve, needs_refinement, rolling_window
-from predictive_world import observations, orbit, swing, DT, SWINGS
+from predictive_world import observations, orbit, swing, DT, SWINGS, MIXED_ORBITS
 from preview_3d import VoxelScene, plan_trajectory
 
 
@@ -51,6 +51,23 @@ class PredictiveTests(unittest.TestCase):
                         np.testing.assert_allclose(track.path[-1],motion((i+30)*DT,key),atol=.002)
                 if i==60:
                     break
+
+    def test_mixed_eight_tracks(self):
+        trackers = [Tracker() for _ in range(8)]
+        for tick, frame in enumerate(observations('mixed8',42)):
+            self.assertEqual(set(frame),set(range(8)))
+            centers = np.array([o.center for o in frame.values()])
+            for i, obs in frame.items():
+                if i:
+                    self.assertGreater(np.linalg.norm(centers[:i]-centers[i],axis=1).min(),.24)
+                if tick > 30:
+                    continue
+                obj = trackers[i].update(obs,30)
+                if tick >= 10:
+                    t = (tick+30)*DT
+                    expected = orbit(t,i,MIXED_ORBITS) if i<5 else swing(t,i-5)
+                    self.assertEqual(obj.model,'CT' if i<5 else 'PEND')
+                    np.testing.assert_allclose(obj.path[-1],expected,atol=.002)
 
     def test_rope_blocks_passage_above_ball(self):
         tr = SimpleNamespace(times=[0,1], total_time=1., durations=np.ones(1),

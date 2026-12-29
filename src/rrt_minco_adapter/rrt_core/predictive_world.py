@@ -5,7 +5,7 @@ import numpy as np
 from scipy.special import ellipj
 
 CASES = ('clear', 'crossing', 'opposite', 'accelerate', 'stop', 'turn', 'leave',
-         'offset', 'multi', 'successive', 'random', 'blocked', 'circle', 'circles', 'pendulum')
+         'offset', 'multi', 'successive', 'random', 'blocked', 'circle', 'circles', 'pendulum', 'mixed8')
 DT = .1
 # Keep the (centre, bounding dimensions) interface for the legacy box planner.
 Sphere = namedtuple('Sphere', 'center size')
@@ -16,14 +16,20 @@ Pendulum = namedtuple('Pendulum', 'center size pivot')
 ORBITS = ((1.6,.95,1.05,.75,10.,1.2,6.),
           (.17,1.1,.75,.65,-9.,-.55,3.),
           (3.28,3.28,1.,.68,-11.,-2.2,9.))
+# Separate lanes for the combined scene, clear of the pendulum sweeps on site.json.
+MIXED_ORBITS = ((1.6,.95,.8,.68,10.,1.2,6.),
+                (.07,1.1,.75,.57,-9.,-.55,3.),
+                (3.28,3.28,.75,.68,-11.,-2.2,9.),
+                (1.45,2.38,1.,.42,8.,-.7,7.),
+                (3.3,1.15,.95,.6,-7.,2.,8.))
 # Fixed pivot, rope length, maximum angle, time of a downward vertical crossing.
 SWINGS = (((1.17,1.03,2.17),1.10,.54,4.),
           ((2.23,1.97,2.42),1.20,.48,7.),
           ((3.17,3.02,2.15),1.05,.55,10.))
 
 
-def orbit(t, key=0):
-    x,y,z,r,period,phase,t0 = ORBITS[key]
+def orbit(t, key=0, orbits=ORBITS):
+    x,y,z,r,period,phase,t0 = orbits[key]
     angle = phase + 2*np.pi*(t-t0)/period
     return [x+r*np.cos(angle), y+r*np.sin(angle), z]
 
@@ -50,12 +56,14 @@ def observations(case, seed):
     for tick in range(651):
         t = tick*DT
         xy = centre + velocity*(t-5.1)
-        if case in ('circle','circles'):
-            yield {i: Sphere(orbit(t,i), [.24]*3)
-                   for i in range(1 if case == 'circle' else len(ORBITS))}
-            continue
-        if case == 'pendulum':
-            yield {i: Pendulum(swing(t,i), [.24]*3, spec[0]) for i,spec in enumerate(SWINGS)}
+        if case in ('circle','circles','pendulum','mixed8'):
+            orbits = {'circle': ORBITS[:1], 'circles': ORBITS,
+                      'pendulum': (), 'mixed8': MIXED_ORBITS}[case]
+            frame = {i: Sphere(orbit(t,i,orbits), [.24]*3) for i in range(len(orbits))}
+            if case in ('pendulum','mixed8'):
+                for i,spec in enumerate(SWINGS):
+                    frame[len(orbits)+i] = Pendulum(swing(t,i), [.24]*3, spec[0])
+            yield frame
             continue
         if case == 'clear':
             yield {}

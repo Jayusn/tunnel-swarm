@@ -4,6 +4,13 @@
 横穿，观察提前计算、延迟切换和减速错峰
 bash ~/match_ws/src/rrt_minco_adapter/scripts/run_predictive_rrt_sim.sh crossing
 
+五个圆周球与三个绳系摆球同时运动
+bash ~/match_ws/src/rrt_minco_adapter/scripts/run_predictive_rrt_sim.sh mixed8
+
+红色为圆周球（编号 0 至 4），紫色为摆球（编号 5 至 7），每个直径 0.24 m。
+圆周周期依次为 10、9、11、8、7 秒。混合场景单独布置圆轨道，摆球沿用 pendulum 的悬点和绳长。
+可追加 playback:=0.5 慢放。CONFLICT 表示无法继续保证净空，实际采样碰撞看 result.json 的 collision。
+
 三个绳系摆球，推荐先用半速观察
 bash ~/match_ws/src/rrt_minco_adapter/scripts/run_predictive_rrt_sim.sh pendulum playback:=0.5
 

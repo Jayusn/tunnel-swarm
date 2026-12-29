@@ -12,7 +12,7 @@ import rospy
 from visualization_msgs.msg import Marker, MarkerArray
 from online_rrt_sim import draw_map, marker, line
 from predictive_rrt import Experiment, positions
-from predictive_world import DT, CASES, observations, orbit, ORBITS, swing
+from predictive_world import DT, CASES, observations, orbit, ORBITS, MIXED_ORBITS, swing
 from predictive_eval import Log, batch
 from preview_3d import VoxelScene, plan_trajectory
 
@@ -60,20 +60,23 @@ def view(sim, case, log):
     for i,(dx,dy) in enumerate(((1,1),(1,-1),(-1,1),(-1,-1))):
         items.append(marker(11+i,Marker.CYLINDER,pos+[.11*dx,.11*dy,.07],
                             (.15,.15,.035),(.04,.45,.95,1.)))
-    if case in ('circle','circles'):
+    orbits = MIXED_ORBITS if case == 'mixed8' else ORBITS
+    if case in ('circle','circles','mixed8'):
         # Ground truth is available to the viewer only.
-        for key in sim.tracks:
-            times = np.linspace(0.,abs(ORBITS[key][4]),121)
-            items.append(line(30+key, [orbit(t,key) for t in times], .018, (.75,.14,.14)))
+        for key in range(min(len(sim.tracks),len(orbits))):
+            times = np.linspace(0.,abs(orbits[key][4]),121)
+            items.append(line(30+key, [orbit(t,key,orbits) for t in times], .018, (.75,.14,.14)))
     for key,obj in sim.tracks.items():
         n = 100*(key+1)
         if hasattr(obj,'pivot'):
             items.append(line(n+40, [obj.pivot,obj.path[0]], .02, (.06,.09,.17)))
             items.append(marker(n+41,Marker.CUBE,obj.pivot,(.10,)*3,(.1,.14,.23,1.)))
-            arc = [swing(t,key) for t in np.linspace(0.,2.5,70)]
+            swing_id = key-len(orbits) if case == 'mixed8' else key
+            arc = [swing(t,swing_id) for t in np.linspace(0.,2.5,70)]
             items.append(line(n+42,arc,.012,(.8,.27,.22)))
         shape = Marker.SPHERE if obj.sphere else Marker.CUBE
-        items.append(marker(n,shape,obj.path[0],obj.size,(*RED,.95)))
+        color = (.58,.08,.82) if case == 'mixed8' and hasattr(obj,'pivot') else RED
+        items.append(marker(n,shape,obj.path[0],obj.size,(*color,.95)))
         items.append(dashed(n+1,obj.path[:11] if hasattr(obj,"pivot") else obj.path,GOLD,.035))
         for j in range(5,min(len(obj.path), 11 if hasattr(obj,"pivot") else 31),5):
             items.append(marker(n+j,shape,obj.path[j],obj.size,(*GOLD,.25)))
@@ -81,6 +84,8 @@ def view(sim, case, log):
     label = marker(20,Marker.TEXT_VIEW_FACING,(-1.1,2.,2.45),(0.,0.,.145),(.02,.04,.14,1.))
     tracks = '  '.join('#%d %s %.2f m/s' % (k,p.model,np.linalg.norm(p.v))
                        for k,p in sim.tracks.items())
+    if case == 'mixed8':
+        tracks = '5 orbit + 3 pendulum'
     ttc = '---' if sim.ttc is None else '%.2fs' % sim.ttc
     ms = '---' if not sim.costs else '%.1fms' % sim.costs[-1]
     label.text = (f'Predictive RRT* + MINCO   {case}   {sim.phase}   {sim.tick*DT:.1f}s\n'
