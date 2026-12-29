@@ -14,6 +14,7 @@ from predictive_world import DT, Sphere, Pendulum
 
 SPEED, ACC = .5, .8
 WINDOW_M, GUIDE_M = 2., .8
+YIELD_STEPS, WAIT_STEPS = round(6./DT), round(12./DT)
 HALF = np.array([.3, .3, .225])
 
 
@@ -58,9 +59,10 @@ class Tracker:
     def __init__(self):
         self.history = deque(maxlen=7)
         self.errors = np.zeros(3)
-        self.next = None
+        self.next = self.orbit = None
 
     def update(self, box, steps):
+        self.orbit = None
         p, size = map(np.asarray, box[:2])
         if self.next is not None and len(self.history) >= 2:
             self.errors = .45*self.errors+.55*np.linalg.norm(p-self.next, axis=1)
@@ -95,6 +97,14 @@ class Tracker:
         # Penalize complexity in ties. One-step residuals select the motion model.
         k = int(np.argmin(self.errors+[0., .00001, .000005]))
         sigma = (.012+min(.18, self.errors[k]/DT))*t[:, 0]
+        # Longer lookahead only for yielding to an established circular track.
+        if k == 2 and isinstance(box, Sphere) and len(v) >= 6 and self.errors[k] < .002:
+            u = np.arange(1, WAIT_STEPS+1)*DT
+            c,s = np.cos(omega*u), np.sin(omega*u)
+            xy = DT*np.cumsum(np.c_[c*vel[0]-s*vel[1], s*vel[0]+c*vel[1]],axis=0)
+            path = np.vstack((p,p+np.c_[xy,u*vel[2]]))
+            self.orbit = SimpleNamespace(path=path, size=size, sphere=True,
+                                         sigma=np.arange(WAIT_STEPS+1)*sigma[1])
         return SimpleNamespace(path=models[k], size=size, sigma=sigma, model=('CV','CA','CT')[k],
                                v=vel, samples=len(v)+1, sphere=isinstance(box, Sphere))
 
@@ -434,6 +444,7 @@ class Experiment:
         self.pending, self.selected = [], ''
         self.done = False
         self.next_try = 0
+        self.orbits = {}
         self.refreshed = False
         self.backup = None
         self.backup_tick = -1
@@ -480,6 +491,7 @@ class Experiment:
             return
         if self.realtime and not self.future.done():
             return
+        waiting = self.phase == "WAITING"
         routes, searches, cost = self.future.result()
         if not self.realtime and (self.tick-self.submitted)*DT < cost:
             return
@@ -489,12 +501,12 @@ class Experiment:
         # Keep the first solution available even if the refinement fails.
         routes = sorted(self.pending+routes, key=lambda r:r[0])
         self.pending = routes
-        if routes:
+        if routes and not waiting:
             self.selected = routes[0][1]
         self.event('PENDING' if routes else 'NO_SOLUTION', ms=cost*1000, searches=searches,
                    candidates=[(r[1],r[0]) for r in routes],
                    metrics=[getattr(r[2], 'metrics', None) for r in routes])
-        self.next_try = self.tick+2
+        self.next_try = self.tick+(5 if waiting else 2)
 
     def prepare_backup(self):
         # Reserve a branch from exactly the next command state. Never reuse it
@@ -564,39 +576,91 @@ class Experiment:
                 return True
         return False
 
+    def wait_for_gap(self):
+        if self.future:
+            self.poll()
+        # Keep the original departure route and a second RRT option around
+        # the predicted blocker. Retest both from rest at the current time.
+        forecast = self.orbits.copy()
+        if self.pending:
+            for key,obj in self.tracks.items():
+                if hasattr(obj,'pivot') and obj.samples >= 3:
+                    path = predict_swing(self.history[key].history, obj.pivot, WAIT_STEPS)
+                    forecast[key] = SimpleNamespace(path=path, pivot=obj.pivot, size=obj.size,
+                                                    sphere=True, sigma=.02*DT*np.arange(WAIT_STEPS+1))
+        obstacle = None
+        for route in self.pending:
+            path = route[2]
+            hits = conflicts(path,0.,forecast,count=int(np.ceil(path.total_time/DT))+self.steps)
+            if not hits:
+                hits = conflicts(path,0.,self.tracks)
+            if not hits:
+                self.pending = [route]
+                if self.commit():
+                    return
+            elif obstacle is None:
+                t,key = hits[0]
+                obj = forecast.get(key,self.tracks[key])
+                obstacle = (obj.path[round(t/DT)],obj.size)
+        if not self.future and self.tick >= self.next_try:
+            scene = self.scene
+            if obstacle is not None:
+                scene = scene.with_box(obstacle)
+            self.pending = self.pending[:1]
+            self.attempts += 1
+            self.join = self.elapsed
+            self.submitted = self.tick
+            self.future = self.pool.submit(restart_path, scene, self.tracks,
+                                           self.trace[-1], self.initial.points[-1], self.seed+self.attempts)
+        self.phase = 'WAITING'
+
+    def yield_before_orbit(self):
+        if not self.orbits or not self.backup or self.backup_tick != self.tick:
+            return False
+        remaining = int(np.ceil((self.tr.total_time-self.elapsed)/DT))+3
+        if not conflicts(self.tr,self.elapsed,self.orbits,count=min(YIELD_STEPS,remaining)):
+            return False
+        stop = self.take_backup()
+        if stop is None or conflicts(stop,0.,self.orbits) or conflicts(stop,0.,self.tracks):
+            return False
+        # Brake at the last verified waiting position before entering the sweep.
+        nxt = brake(self.tr,self.elapsed+DT,self.scene,self.tracks,1)
+        if nxt is not None and conflicts(nxt,0.,self.orbits,1):
+            self.intervene(stop,True)
+            return True
+        return False
+
     def step(self, frame):
         self.tick += 1
         if self.tick:
             self.elapsed = min(self.tr.total_time, self.elapsed+DT)
         self.history = {k:self.history.get(k) or Tracker() for k in frame}
         self.tracks = {k:self.history[k].update(frame[k], self.steps) for k in frame}
+        self.orbits = {k:h.orbit for k,h in self.history.items() if h.orbit is not None}
         self.trace.append(self.tr.derivative(self.elapsed))
         hits = conflicts(self.tr, self.elapsed, self.tracks)
         self.ttc, self.threat = hits[0] if hits else (None,None)
         if self.tick >= 650:
-            self.event('TIMEOUT')
+            self.event('HOLD' if self.phase == 'WAITING' else 'TIMEOUT')
             self.done = True
             return
-        if self.phase in ('BRAKING','STOPPED'):
+        if self.phase in ('BRAKING','WAITING'):
             if hits and self.ttc <= self.tr.total_time-self.elapsed+.3:
-                if self.future:
-                    self.discard('waiting position threatened')
-                self.event('CONFLICT')
+                self.event('CONFLICT',reason='waiting position threatened')
                 self.done = True
             elif self.elapsed >= self.tr.total_time:
                 if self.phase == 'BRAKING':
-                    self.event('STOPPED', action='restart search')
-                    self.attempts += 1
-                    self.join = self.elapsed
-                    self.submitted = self.tick
-                    self.future = self.pool.submit(restart_path, self.scene, self.tracks,
-                                                   self.trace[-1], self.initial.points[-1], self.seed)
+                    self.selected = ''
+                    self.event('WAITING')
+                    self.next_try = self.tick
+                if any(spans_workspace(self.scene,obj,self.trace[-1],self.initial.points[-1])
+                       and np.linalg.norm(obj.v)<.01 for obj in self.tracks.values()):
+                    self.pending = []
+                    if self.future:
+                        self.future.cancel()
+                        self.future = None
                 else:
-                    self.poll()
-                    if not self.future and not self.commit():
-                        self.event('CONFLICT' if hits else 'HOLD', ttc=self.ttc,
-                                   reason='No valid restart trajectory')
-                        self.done = True
+                    self.wait_for_gap()
             return
         if self.elapsed >= self.tr.total_time:
             self.event('GOAL' if not hits else 'CONFLICT')
@@ -604,6 +668,8 @@ class Experiment:
             return
         self.window = rolling_window(self.tr, self.elapsed, self.ttc, self.steps*DT)
         self.poll()
+        if self.yield_before_orbit():
+            return
         if not hits:
             self.prepare_backup()
             if self.pending or self.future:

@@ -218,6 +218,36 @@ class PredictiveTests(unittest.TestCase):
         sim.tick += 1
         self.assertIsNone(sim.take_backup())
 
+    def waiting_sim(self):
+        sim = self.rolling_sim()
+        sim.realtime = False
+        for frame in observations('blocked',42):
+            sim.step(frame)
+            if sim.phase == 'WAITING' or sim.done or sim.tick >= 100:
+                break
+        self.assertEqual(sim.phase,'WAITING')
+        for _ in range(10):
+            sim.step(frame)
+            self.assertEqual(sim.phase,'WAITING')
+            np.testing.assert_allclose(sim.trace[-1],sim.trace[-2],atol=1e-8)
+        return sim
+
+    def test_resume_after_gap(self):
+        sim = self.waiting_sim()
+        for _ in range(300):
+            sim.step({})
+            if sim.done:
+                break
+        self.assertEqual(sim.phase,'GOAL')
+        resume = next(e for e in sim.events if e.get('route') == 'RESUME')
+        self.assertLessEqual(max(resume['pva']),1e-6)
+
+    def test_threatened_wait(self):
+        sim = self.waiting_sim()
+        sim.step({1: (sim.trace[-1],[.2,.2,.8])})
+        self.assertTrue(sim.done)
+        self.assertEqual(sim.phase,'CONFLICT')
+
     def test_clear_and_blocked(self):
         data = dict(scene=dict(bounds=[-2,6,-2,6], resolution=.1),
                     voxels=[[-1.5,-1.5,.1]])

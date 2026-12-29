@@ -10,6 +10,12 @@ bash ~/match_ws/src/rrt_minco_adapter/scripts/run_predictive_rrt_sim.sh mixed6
 红色圆周球编号 0 至 2，紫色摆球编号 3 至 5。沿用 mixed8 前三条圆轨道和全部摆球。
 可追加 seed:=8 更换 RRT 采样种子，六球的运动保持不变。
 
+停车让行全自动，无需手动恢复。BRAKING 制动，WAITING 悬停，每 0.1 秒复核通行条件。
+常规预测 3 秒。稳定圆周运动额外前看最多 6 秒，提前选择不易被扫到的停车点。
+等待时对圆周球、摆球和绳索最多预测 12 秒，复核续飞路线，未通过的候选线不显示。
+确认可通行后切换到 RESUME 轨迹。停车点面临迫近冲突时报告 CONFLICT。
+仿真总时长达到 65 秒仍在等待则以 HOLD 结束。
+
 五个圆周球与三个绳系摆球同时运动
 bash ~/match_ws/src/rrt_minco_adapter/scripts/run_predictive_rrt_sim.sh mixed8
 

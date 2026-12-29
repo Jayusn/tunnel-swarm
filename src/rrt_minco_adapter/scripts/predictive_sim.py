@@ -37,7 +37,7 @@ def view(sim, case, log):
     if sim.switches or sim.brakes:
         remaining = positions(sim.tr,np.linspace(sim.elapsed,sim.tr.total_time,120))
         items.append(line(3,remaining,.063,GREEN))
-    if not sim.done and sim.phase not in ('BRAKING','STOPPED'):
+    if not sim.done and sim.phase not in ('BRAKING','WAITING'):
         end = sim.tr.derivative(sim.window.end)
         items.append(marker(15,Marker.SPHERE,end,(.105,)*3,(.02,.1,.23,1.)))
         if len(sim.window.guide) >= 2:
@@ -45,11 +45,11 @@ def view(sim, case, log):
         if sim.backup is not None:
             items.append(line(17,sim.backup.points,.085,(.88,.12,.56)))
             items.append(marker(18,Marker.CUBE,sim.backup.points[-1],(.11,)*3,(.88,.12,.56,1.)))
-    if sim.pending:
+    if sim.pending and sim.phase != 'WAITING':
         curve = sim.pending[0][2]
         points = positions(curve,np.linspace(0.,curve.total_time,70))
         items.append(dashed(4,points,(1.,.36,.0),.085))
-    if (sim.pending or sim.future) and sim.phase != 'STOPPED':
+    if (sim.pending or sim.future) and sim.phase != 'WAITING':
         items.append(marker(5,Marker.SPHERE,sim.tr.derivative(sim.join),(.18,)*3,(1.,)*4))
     if sim.ttc is not None and sim.phase not in ('SWITCHING','BRAKING'):
         items.append(marker(6,Marker.SPHERE,sim.tr.derivative(sim.elapsed+sim.ttc),
