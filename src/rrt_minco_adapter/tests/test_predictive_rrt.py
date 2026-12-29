@@ -5,7 +5,7 @@ from types import SimpleNamespace
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]/'rrt_core'))
-from predictive_rrt import Tracker, Experiment, conflicts
+from predictive_rrt import Tracker, Experiment, conflicts, fit, score_route, solve
 from predictive_world import observations
 from preview_3d import VoxelScene, plan_trajectory
 
@@ -32,6 +32,42 @@ class PredictiveTests(unittest.TestCase):
         self.assertAlmostEqual(hit,.03,places=3)
         box.path[:,1] = .5
         self.assertFalse(conflicts(tr,0.,{5:box}))
+
+    def test_local_and_full_compete_from_moving_state(self):
+        scene = VoxelScene(dict(scene=dict(bounds=[-2,6,-2,6], resolution=.1),
+                                voxels=[[-1.5,-1.5,.1]]))
+        tr = fit(scene, [[0,0,.5],[1,0,.5],[2,0,.5],[3,1,.5],[4,1,.5]],
+                 [4.,3.,4.,4.], np.zeros((2,3)))
+        sim = Experiment(scene,tr)
+        self.addCleanup(sim.pool.shutdown)
+        obj = Tracker().update(([2.,4.,.4],[.2,.2,.8]),30)
+        routes, _, _ = solve(tr,2.,scene,{0:obj},0,2.,5,7,sim.clearance_tree)
+        self.assertEqual({r[1].split('_')[0] for r in routes}, {'LOCAL','FULL'})
+        self.assertGreater(np.linalg.norm(tr.derivative(2.,1)),.2)
+        for score, name, curve, stats in routes:
+            self.assertEqual(score, score_route(curve.metrics))
+            for k in range(3):
+                np.testing.assert_allclose(curve.derivative(0,k),tr.derivative(2.,k),atol=1e-6)
+                np.testing.assert_allclose(curve.derivative(curve.total_time,k),
+                                           tr.derivative(tr.total_time,k),atol=1e-6)
+            if name.startswith('FULL'):
+                np.testing.assert_allclose(stats['route'][-1],[4,1,.5],atol=1e-6)
+                self.assertFalse(hasattr(curve,'rejoin'))
+            else:
+                self.assertLess(curve.rejoin['rejoin_s'],tr.total_time)
+        sim.elapsed = 2.
+        sim.pending = list(reversed(routes))
+        self.assertTrue(sim.commit())
+        self.assertEqual(sim.events[-1]['route'],routes[0][1])
+        self.assertTrue(sim.selected.startswith('FULL'))
+
+    def test_score_penalizes_each_cost(self):
+        m = dict(length_m=5.,duration_s=12.,mean_jerk_sq=.4,curvature=2.,
+                 static_risk=.2,dynamic_risk=.2,compute_ms=20.)
+        for key in m:
+            worse = dict(m)
+            worse[key] *= 2
+            self.assertGreater(score_route(worse),score_route(m))
 
     def test_clear_and_blocked(self):
         data = dict(scene=dict(bounds=[-2,6,-2,6], resolution=.1),

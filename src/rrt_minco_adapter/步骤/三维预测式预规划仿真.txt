@@ -21,9 +21,22 @@ multi 双障碍，successive 先后出现，blocked 完全封堵
 蓝线为原轨迹，紫线为已走路径，橙色虚线为备选轨迹，绿线为切换后剩余轨迹。
 红箱是当前障碍，黄色为预测，浅橙包络表示不确定性。红球标出预测冲突位置，白球标出计划切换点。
 PREPLANNING 后台规划，PENDING 等待切换，SWITCHING 复核通过并切换，CANCELLED 取消。
-TIME 表示调整通过时间，路线可能重叠。LEFT、RIGHT、OVER 是搜索引导方向。
+LOCAL_TIME 沿原路线调速，LOCAL_LEFT、LOCAL_RIGHT、LOCAL_OVER 局部绕行后接回原路线。
+FULL_LEFT、FULL_RIGHT、FULL_OVER 从预计切换状态重新搜索到终点，允许与原轨迹重合。
+LEFT、RIGHT、OVER 是搜索引导方向。橙色虚线仅显示当前排名第一的候选。
 GOAL 到达，BRAKING 制动，HOLD 停车未到达，CONFLICT 仍有风险，TIMEOUT 超时。终态保留画面。
 若要看短暂事件，请看终端或 events.json。慢放会改变后台计算可用时间。
+
+比较局部修复与剩余全程重规划
+bash ~/match_ws/src/rrt_minco_adapter/scripts/run_predictive_rrt_sim.sh turn
+
+两类候选均从同一预计切换位置、速度、加速度出发，比较到任务终点的全部剩余轨迹。
+综合代价越低越好。长度权重 25%，时长 30%，平滑度 18%，净空风险 22%，计算耗时 5%。
+长度和时长分别按 6 m、14 s 归一化。平滑度综合平均 jerk 平方与峰值曲率。
+静态净空按体素膨胀后采样估计，动态净空只计算预测窗口内的风险，取两项风险的较大值。
+耗时按单条候选的搜索、拟合与校验时间计，100 ms 封顶。整轮计算耗时另记。
+切换时用最新预测重新筛选和评分。events.json 中 PENDING 的 candidates 和 metrics 逐项对应。
+SWITCHING 的 ranking 为复核后的排序。若只剩一类可行路线，仍可能绕远，不能据此判定它优于另一类。
 
 实验条件
 只使用本机 127.0.0.1 端口 14330 和 ~/rrt_maps/site.json，不连接飞控。

@@ -128,7 +128,51 @@ def restart_path(scene, tracks, start, goal, seed):
     return [(0., 'RESUME', curve, curve.rejoin)], [curve.rejoin], perf_counter()-began
 
 
-def solve(tr, join, scene, tracks, key, hit, delay, seed):
+def score_route(metrics):
+    # Dimensionless costs, lower is better. Saturate the solve-time term at 100 ms.
+    smooth = .5*(metrics['mean_jerk_sq']/4 + metrics['curvature']/4)
+    return (.25*metrics['length_m']/6 + .30*metrics['duration_s']/14 +
+            .18*smooth + .22*max(metrics['static_risk'], metrics['dynamic_risk']) +
+            .05*min(metrics['compute_ms']/100, 1.))
+
+
+def proximity(gap):
+    costs = np.clip(1.-gap/.2, 0., 1.)
+    return .5*(costs.max()+costs.mean())
+
+
+def dynamic_risk(curve, tracks, delay):
+    hazard = 0.
+    for obj in tracks.values():
+        future = obj.path[delay:]
+        gap = (abs(positions(curve, DT*np.arange(len(future)))-future)
+               -obj.size/2-HALF-obj.sigma[delay:, None]).max(axis=1)
+        hazard = max(hazard, proximity(gap))
+    return hazard
+
+
+def evaluate_quality(curve, scene, clearance_tree, tracks, delay, compute_ms):
+    # Compare the entire remaining flight, including any unchanged suffix.
+    # Exact integral of squared jerk for each normalized quintic.
+    c = curve.coefficients
+    jerk = c[:, 3:]*np.array([6.,24.,60.])[None,:,None]
+    powers = np.arange(3)
+    integral = np.einsum('ijk,ilk,jl,i->', jerk, jerk,
+                         1./(1+powers[:,None]+powers), curve.durations**-5)
+    # Clearance samples only rank trajectories that already passed certification.
+    pts = positions(curve, np.linspace(0.,curve.total_time,65))
+    # Scaled L-infinity finds the closest inflated voxel. The shortest
+    # half-axis converts relative separation to a conservative metre estimate.
+    dist = clearance_tree.query(pts/scene.half, p=np.inf)[0]
+    static = proximity((dist-1.)*scene.half.min())
+    dynamic = dynamic_risk(curve, tracks, delay)
+    return dict(length_m=np.linalg.norm(np.diff(curve.points,axis=0),axis=1).sum(),
+                duration_s=curve.total_time, mean_jerk_sq=integral/curve.total_time,
+                curvature=peak_curvature(curve.points), static_risk=static,
+                dynamic_risk=dynamic, compute_ms=compute_ms)
+
+
+def solve(tr, join, scene, tracks, key, hit, delay, seed, clearance_tree):
     began = perf_counter()
     obj = tracks[key]
     if not obj.v.any() and spans_workspace(scene, obj, tr.derivative(join), tr.derivative(tr.total_time)):
@@ -142,35 +186,27 @@ def solve(tr, join, scene, tracks, key, hit, delay, seed):
     goal = tr.derivative(end)
     times = np.linspace(join, end, max(4, int((end-join)/.55)+1))
     knots = positions(tr, times)
-    tree = cKDTree(positions(tr, np.linspace(join, tr.total_time, 180)))
+    destination = tr.derivative(tr.total_time)
     candidates = []
     searches = []
 
-    def evaluate(name, points, durations, stats=None):
+    def evaluate(name, points, durations, stats=None, full=False, search_ms=0.):
+        if name == 'LOCAL_TIME' and head[0]@obj.v < -.8*np.linalg.norm(head[0])*np.linalg.norm(obj.v):
+            return
+        started = perf_counter()
         try:
-            patch = fit(scene, points, durations, head, tail)
-            candidate = splice(patch, tr, idx)
+            if full:
+                # Free terminal approach, at rest at the mission goal. No splice.
+                candidate = fit(scene, points, durations, head)
+            else:
+                candidate = splice(fit(scene, points, durations, head, tail), tr, idx)
         except (ValueError, np.linalg.LinAlgError):
             return
-        if name == 'TIME' and head[0]@obj.v < -.8*np.linalg.norm(head[0])*np.linalg.norm(obj.v):
-            return  # Slowing down on the same line cannot resolve a head-on encounter.
         if conflicts(candidate, 0., tracks, delay):
             return
-        path = candidate.points
-        length = np.linalg.norm(np.diff(path, axis=0), axis=1).sum()
-        deviation = tree.query(path)[0].mean()
-        jerk = np.mean([np.linalg.norm(candidate.derivative(t, 3))**2
-                        for t in np.linspace(0, candidate.total_time, 32)])
-        risk = 0.
-        for other in tracks.values():
-            future = other.path[delay:]
-            margin = (abs(positions(candidate, DT*np.arange(len(future)))-future)
-                      -other.size/2-HALF-other.sigma[delay:, None]).max(axis=1)
-            risk = max(risk, np.maximum(0., 1.-margin/.2).mean())
-        terms = np.array([length/6, candidate.total_time/14, jerk/4,
-                          peak_curvature(path)/4, risk, deviation/.5])
-        score = float(terms @ [.25,.30,.06,.09,.16,.14])
-        candidates.append((score, name, candidate, stats))
+        ms = search_ms + (perf_counter()-started)*1000
+        candidate.metrics = evaluate_quality(candidate, scene, clearance_tree, tracks, delay, ms)
+        candidates.append((score_route(candidate.metrics), name, candidate, stats))
 
     # Retiming uses only knots sampled on the original RRT trajectory.
     # Slow earlier on the existing curve, then regain the downstream speed.
@@ -183,33 +219,41 @@ def solve(tr, join, scene, tracks, key, hit, delay, seed):
             u = np.clip(t/ramp, 0., 1.)
             return ramp*u**3*(1.-.5*u)+np.maximum(0., t-ramp)
         progress = dt-.88*(integral(dt)-integral(dt-ramp-rest))
-        evaluate('TIME', positions(tr,join+progress), np.diff(dt))
+        evaluate('LOCAL_TIME', positions(tr,join+progress), np.diff(dt))
     u = np.linspace(0., 1., len(times))
     for extra in (.6, 1.2, 2., 3., 4.):
-        evaluate('TIME', knots, np.diff(times+extra*u*u*(3.-2*u)))
+        evaluate('LOCAL_TIME', knots, np.diff(times+extra*u*u*(3.-2*u)))
 
     # A short encounter snapshot guides each spatial search. Approval uses
     # all predicted tracks over time, never a union of their entire sweeps.
     local = scene.with_box((obj.path[aim], obj.size)).padded(.015)
-    for i, (name, side) in enumerate((('LEFT',1), ('RIGHT',-1), ('OVER',0))):
-        try:
-            route, stats = plan(local, start, goal, seed=seed+i, iterations=450,
-                                guide_sample=channel_sampler(local,start,goal,side),
-                                timeout=.018, optimization_time=.002, step=.4, connect=.8)
-        except (RuntimeError, ValueError):
-            searches.append(dict(bias=name, found=False))
-            continue
-        stats.update(bias=name, found=True, route=np.asarray(route).tolist())
-        searches.append(stats)
-        ds = np.diff(route, axis=0)
-        dt = np.maximum(np.linalg.norm(ds,axis=1)/.43, abs(ds[:,2])/.13)
-        evaluate(name, route, dt, stats)
-        # Redistribute time near the RRT corner. Preserve both endpoint states.
-        if len(route) > 2:
-            dense = np.empty((2*len(route)-1, 3))
-            dense[::2] = route
-            dense[1::2] = .5*(np.asarray(route[1:])+route[:-1])
-            evaluate(name, dense, np.repeat(dt/2, 2), stats)
+    # When the next rejoin knot is the destination the spatial searches coincide.
+    targets = [(True, destination)]
+    if idx < len(tr.times)-1:
+        targets.insert(0, (False, goal))
+    for full, target in targets:
+        for i, (bias, side) in enumerate((('LEFT',1), ('RIGHT',-1), ('OVER',0))):
+            name = ('FULL_' if full else 'LOCAL_')+bias
+            began_search = perf_counter()
+            try:
+                route, stats = plan(local, start, target, seed=seed+i, iterations=450,
+                                    guide_sample=channel_sampler(local,start,target,side),
+                                    timeout=.018, optimization_time=.002, step=.4, connect=.8)
+            except (RuntimeError, ValueError):
+                searches.append(dict(bias=name, found=False))
+                continue
+            stats.update(bias=name, found=True, route=np.asarray(route).tolist())
+            searches.append(stats)
+            ds = np.diff(route, axis=0)
+            dt = np.maximum(np.linalg.norm(ds,axis=1)/.43, abs(ds[:,2])/.13)
+            search_ms = (perf_counter()-began_search)*1000
+            evaluate(name, route, dt, stats, full, search_ms)
+            # Redistribute time near the RRT corner. Preserve both endpoint states.
+            if full or len(route) > 2:
+                dense = np.empty((2*len(route)-1, 3))
+                dense[::2] = route
+                dense[1::2] = .5*(np.asarray(route[1:])+route[:-1])
+                evaluate(name, dense, np.repeat(dt/2, 2), stats, full, search_ms)
     return sorted(candidates, key=lambda x:x[0]), searches, perf_counter()-began
 
 
@@ -219,6 +263,7 @@ class Experiment:
         if not 1 <= horizon <= 3:
             raise ValueError('horizon must be 1..3 s')
         self.scene, self.initial, self.tr = scene, initial, initial
+        self.clearance_tree = cKDTree(scene.points/scene.half)
         self.seed, self.steps = seed, round(horizon/DT)
         self.pool = ThreadPoolExecutor(max_workers=1)
         self.realtime, self.reactive = realtime, reactive
@@ -257,7 +302,7 @@ class Experiment:
         self.event('PREPLANNING', ttc=self.ttc, obstacle=self.threat, deadline=self.deadline*DT,
                    predicted_contact_s=self.tick*DT+self.ttc, lead_s=lead*DT)
         self.future = self.pool.submit(solve, self.tr, self.join, self.scene,
-                                       self.tracks, self.threat, self.ttc, lead, self.seed)
+                                       self.tracks, self.threat, self.ttc, lead, self.seed, self.clearance_tree)
         self.submitted = self.tick
 
     def poll(self):
@@ -274,7 +319,8 @@ class Experiment:
         if routes:
             self.selected = routes[0][1]
         self.event('PENDING' if routes else 'NO_SOLUTION', ms=cost*1000, searches=searches,
-                   candidates=[(r[1],r[0]) for r in routes])
+                   candidates=[(r[1],r[0]) for r in routes],
+                   metrics=[getattr(r[2], 'metrics', None) for r in routes])
         self.next_try = self.tick+2
 
     def intervene(self, stop):
@@ -290,15 +336,27 @@ class Experiment:
         self.event('BRAKING')
 
     def commit(self):
+        # At handover the forecast now extends beyond the original horizon.
+        viable = []
         for score, name, path, stats in self.pending:
+            if conflicts(path, 0., self.tracks):
+                continue
+            if hasattr(path, 'metrics'):
+                path.metrics = dict(path.metrics, dynamic_risk=dynamic_risk(path, self.tracks, 0))
+                score = score_route(path.metrics)
+            viable.append((score, name, path, stats))
+        viable.sort(key=lambda r:r[0])
+        for score, name, path, stats in viable:
             err = [np.linalg.norm(self.tr.derivative(self.elapsed,k)-path.derivative(0,k))
                    for k in range(3)]
-            if max(err) <= 1e-6 and not conflicts(path, 0., self.tracks):
+            if max(err) <= 1e-6:
                 self.tr, self.elapsed = path, 0.
                 self.selected, self.pending = name, []
                 self.switches += 1
                 self.event('SWITCHING', route=name, pva=err, rrt=stats, ttc=self.ttc,
-                           rejoin_pva=path.rejoin.get('rejoin_errors'), score=score)
+                           rejoin_pva=getattr(path,'rejoin',{}).get('rejoin_errors'),
+                           metrics=getattr(path,'metrics',None), score=score,
+                           ranking=[(r[1],r[0]) for r in viable])
                 return True
         return False
 
