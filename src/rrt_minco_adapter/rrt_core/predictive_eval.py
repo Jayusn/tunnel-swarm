@@ -44,11 +44,11 @@ class Log:
         self.margin = min(self.margin, (delta-HALF).max(axis=1).min())
         self.body_gap = min(self.body_gap, (delta-[.185,.185,.125]).max(axis=1).min())
         v,a,j = [sim.tr.derivative(sim.elapsed,i) for i in (1,2,3)]
-        self.rows.append([t,*p,*v,*a,j@j,sim.phase,sim.ttc,sim.selected])
+        self.rows.append([t,*p,*v,*a,j@j,sim.phase,sim.ttc,sim.selected,sim.backup is not None])
 
     def save(self, sim, out, case, seed, obstacle_seed):
         out.mkdir(parents=True, exist_ok=True)
-        write_csv(out/'trajectory.csv','time_s x y z vx vy vz ax ay az jerk_squared state ttc route',self.rows)
+        write_csv(out/'trajectory.csv','time_s x y z vx vy vz ax ay az jerk_squared state ttc route backup_ready',self.rows)
         write_csv(out/'truth.csv','tick id x y z',((*idx,*p) for idx,p in self.truth.items()))
         write_csv(out/'prediction.csv','tick id lead_ticks x y z model padding_m',self.forecasts)
         errors = [(k,np.linalg.norm(np.array(pos[:3])-self.truth[i+k,key]))
@@ -71,6 +71,8 @@ class Log:
                       p95_ms=np.percentile(times,95) if times else None,
                       p99_ms=np.percentile(times,99) if times else None,
                       first_conflict_s=next((r[0] for r in self.rows if r[12] is not None),None),
+                      backups_ready=sim.backup_count,
+                      backups_used=sum(e.get('prepared',False) for e in sim.events if e['state']=='BRAKING'),
                       plans=sim.attempts, switches=sim.switches, brakes=sim.brakes, cancels=sim.cancels)
         (out/'events.json').write_text(json.dumps(sim.events,indent=2,default=float))
         (out/'result.json').write_text(json.dumps(result,indent=2,default=float))

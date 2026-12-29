@@ -17,7 +17,21 @@ bash ~/match_ws/src/rrt_minco_adapter/scripts/run_predictive_rrt_sim.sh batch --
 clear 无动态障碍，offset 错时通过，opposite 相向，accelerate 加速，stop 突停，turn 转弯
 multi 双障碍，successive 先后出现，blocked 完全封堵
 
+滚动规划与备用制动
+每 0.1 秒更新前方约 2 m 的滚动窗口，按多项式分段点选取冲突后的局部目标，实际距离会有偏差。
+没有预测冲突时沿用当前轨迹。发现风险后，按剩余制动时间提前 0.2 至 0.7 秒选取切换点。
+切换前继续执行旧轨迹并逐帧复核。切换点后最多 0.8 m 的可用段为 RRT 提供采样引导，
+遇到预测冲突提前 0.1 秒截断。左右搜索保留独立采样，新轨迹可以离开原路线。
+每帧尝试从下一帧状态生成 MINCO 停车轨迹，检查到停车后至少 0.3 秒。
+切换超时且冲突仍在、制动余量不足或下一帧无法继续准备制动时，复核并优先用已准备的轨迹。
+过期、起始状态不匹配或有新冲突的备用轨迹不能接管。停车后仍需持续检查，无法保证长期安全。
+
+观察完全封堵下的备用制动
+bash ~/match_ws/src/rrt_minco_adapter/scripts/run_predictive_rrt_sim.sh blocked playback:=0.5
+
 读图
+深色小球为滚动窗口末端，青色为可继承的引导段，粉色线和方块为下一帧备用制动轨迹及停车点。
+Brake READY 表示已准备备用轨迹，BRAKING 表示正在制动。
 蓝线为原轨迹，紫线为已走路径，橙色虚线为备选轨迹，绿线为切换后剩余轨迹。
 红箱是当前障碍，黄色为预测，浅橙包络表示不确定性。红球标出预测冲突位置，白球标出计划切换点。
 PREPLANNING 后台规划，PENDING 等待切换，SWITCHING 复核通过并切换，CANCELLED 取消。
@@ -54,6 +68,8 @@ SWITCHING 的 ranking 为复核后的排序。若只剩一类可行路线，仍�
 predictive 延迟切换，next_tick 同参数同预测但下一帧尝试切换。离线按实际求解耗时折算仿真帧。
 original 为旧版仿真，速度 0.2 m/s、水平净空 0.28 m，仅作参考，空白指标未计算。
 前两组有 trajectory.csv、truth.csv、prediction.csv、events.json 和 result.json。
+trajectory.csv 的 backup_ready 表示该帧结束时是否有备用轨迹。result.json 的 backups_ready 为生成次数，
+backups_used 为实际接管次数。events.json 中 BRAKING 的 prepared 标明是否用了提前生成的轨迹。
 mean_ms 是已取回的后台求解耗时均值。min_margin_m 是扣除净空后的最小轴向分离余量。
 碰撞和余量统计按 10 Hz 采样，冲突终止后不再评测。到达且采样余量为正才计成功。
 随机种子固定时，机器负载和限时搜索仍可能影响结果。仿真结果不能作为实飞验证。

@@ -13,6 +13,7 @@ from preview_3d import channel_sampler, plan_trajectory
 from predictive_world import DT
 
 SPEED, ACC = .5, .8
+WINDOW_M, GUIDE_M = 2., .8
 HALF = np.array([.3, .3, .225])
 
 
@@ -93,6 +94,40 @@ def fit(scene, points, dt, head, tail=None):
     return MovingTrajectory(guide, scene, *head, end_va=tail, heads=(1.,), max_speed=SPEED)
 
 
+def rolling_window(tr, elapsed, ttc, forecast_s=np.inf):
+    # Chord lengths approximate arc length. These samples only select the
+    # search horizon and guide, never replace continuous collision checks.
+    ts = np.arange(elapsed, tr.total_time, DT)
+    ts = np.r_[ts, tr.total_time]
+    points = positions(tr, ts)
+    distance = np.r_[0., np.cumsum(np.linalg.norm(np.diff(points, axis=0), axis=1))]
+    end = np.interp(WINDOW_M, distance, ts)
+    safe = min(np.interp(GUIDE_M, distance, ts), elapsed+forecast_s,
+               elapsed+max(0., ttc-DT) if ttc is not None else end)
+    return SimpleNamespace(end=end, safe=safe,
+                           guide=points[ts <= safe+1e-9],
+                           length=np.interp(safe, ts, distance))
+
+
+def inherited_sampler(base, guide):
+    # A soft bias: no mandatory waypoint and no requirement to return to the guide.
+    def sample(rng):
+        if len(guide) > 1 and rng.random() < .25:
+            return tuple(guide[rng.randrange(1,len(guide))])
+        return base(rng)
+    return sample
+
+
+def verified_stop(stop, tracks, delay=0):
+    if stop is None:
+        return False
+    if not tracks:
+        return True
+    steps = int(np.ceil(stop.total_time/DT))+3
+    return (all(len(obj.path) > steps+delay for obj in tracks.values())
+            and not conflicts(stop, 0., tracks, delay, steps))
+
+
 def brake(tr, at, scene, tracks, delay=0):
     p, v, a = [tr.derivative(at, k) for k in range(3)]
     for duration in (.65, 1., 1.4, 1.9):
@@ -100,8 +135,7 @@ def brake(tr, at, scene, tracks, delay=0):
             stop = fit(scene, [p, p+v*duration/2+a*duration**2/12], [duration], (v,a))
         except ValueError:
             continue
-        if (not tracks or (stop.total_time+.2 <= (len(next(iter(tracks.values())).path)-1-delay)*DT
-                           and not conflicts(stop, 0., tracks, delay, int(np.ceil(stop.total_time/DT))+3))):
+        if verified_stop(stop, tracks, delay):
             return stop
     return None
 
@@ -194,7 +228,11 @@ def solve(tr, join, scene, tracks, key, hit, delay, seed, clearance_tree):
     aim = min(len(obj.path)-1, int(round(hit/DT)))
     start = tr.derivative(join)
     head = (tr.derivative(join, 1), tr.derivative(join, 2))
-    idx = min(len(tr.times)-1, np.searchsorted(tr.times, join+max(3., hit-delay*DT+1.6)))
+    window = rolling_window(tr, join, hit-delay*DT, (len(obj.path)-1-delay)*DT)
+    # Pick a knot near the moving horizon, beyond the predicted encounter.
+    idx = max(np.searchsorted(tr.times, join+max(0., hit-delay*DT)+.5),
+              np.searchsorted(tr.times, window.end, side='right')-1)
+    idx = min(len(tr.times)-1, idx)
     end = tr.times[idx]
     tail = (tr.derivative(end, 1), tr.derivative(end, 2))
     goal = tr.derivative(end)
@@ -250,8 +288,12 @@ def solve(tr, join, scene, tracks, key, hit, delay, seed, clearance_tree):
             name = ('FULL_' if full else 'LOCAL_')+bias
             began_search = perf_counter()
             try:
+                sampler = channel_sampler(local,start,target,side)
+                # Preserve independent lateral searches for route diversity.
+                if side == 0:
+                    sampler = inherited_sampler(sampler, window.guide)
                 route, stats = plan(local, start, target, seed=seed+i, iterations=450,
-                                    guide_sample=channel_sampler(local,start,target,side),
+                                    guide_sample=sampler,
                                     timeout=.018, optimization_time=.002, step=.4, connect=.8)
             except (RuntimeError, ValueError):
                 searches.append(dict(bias=name, found=False))
@@ -290,9 +332,14 @@ class Experiment:
         self.done = False
         self.next_try = 0
         self.refreshed = False
+        self.backup = None
+        self.backup_tick = -1
+        self.backup_count = 0
+        self.window = rolling_window(initial, 0., None)
 
     def event(self, name, **fields):
         if name in ('HOLD','CONFLICT','TIMEOUT','GOAL'):
+            self.backup = None
             self.pending, self.selected = [], ''
             if self.future:
                 self.future.cancel()
@@ -318,6 +365,7 @@ class Experiment:
             self.selected = ''
         self.event('REFINING' if refresh else 'PREPLANNING', ttc=self.ttc,
                    obstacle=self.threat, deadline=self.deadline*DT,
+                   window_end=self.window.end, safe_guide_m=self.window.length,
                    predicted_contact_s=self.tick*DT+self.ttc, lead_s=lead*DT)
         self.future = self.pool.submit(solve, self.tr, self.join, self.scene,
                                        self.tracks, self.threat, self.ttc, lead,
@@ -345,17 +393,41 @@ class Experiment:
                    metrics=[getattr(r[2], 'metrics', None) for r in routes])
         self.next_try = self.tick+2
 
-    def intervene(self, stop):
+    def prepare_backup(self):
+        # Reserve a branch from exactly the next command state. Never reuse it
+        # across trajectory switches or after its handover tick has passed.
+        self.backup = None
+        if self.elapsed+DT >= self.tr.total_time or (self.ttc is not None and self.ttc <= DT):
+            return
+        self.backup = brake(self.tr, self.elapsed+DT, self.scene, self.tracks, 1)
+        if self.backup is not None:
+            self.backup_tick = self.tick+1
+            self.backup_count += 1
+
+    def take_backup(self):
+        stop = self.backup
+        if stop is None or self.backup_tick != self.tick:
+            return None
+        if not verified_stop(stop, self.tracks):
+            return None
+        if any(np.linalg.norm(stop.derivative(0,k)-self.tr.derivative(self.elapsed,k)) > 1e-6
+               for k in range(3)):
+            return None
+        return stop
+
+    def intervene(self, stop, prepared=False):
         if self.pending or self.future:
             self.discard('braking deadline')
         if stop is None:
             self.event('CONFLICT', reason='No verified stop')
             self.done = True
             return
+        self.backup = None
         self.tr, self.elapsed = stop, 0.
+        self.window = rolling_window(stop, 0., None)
         self.brakes += 1
         self.selected = 'BRAKE'
-        self.event('BRAKING')
+        self.event('BRAKING', prepared=prepared, duration_s=stop.total_time)
 
     def commit(self):
         # At handover the forecast now extends beyond the original horizon.
@@ -376,9 +448,13 @@ class Experiment:
                     self.future.cancel()
                     self.future = None
                 self.tr, self.elapsed = path, 0.
+                old_ttc = self.ttc
+                self.ttc, self.threat = None, None
+                self.window = rolling_window(path, 0., None, self.steps*DT)
+                self.prepare_backup()
                 self.selected, self.pending = name, []
                 self.switches += 1
-                self.event('SWITCHING', route=name, pva=err, rrt=stats, ttc=self.ttc,
+                self.event('SWITCHING', route=name, pva=err, rrt=stats, ttc=old_ttc,
                            rejoin_pva=getattr(path,'rejoin',{}).get('rejoin_errors'),
                            metrics=getattr(path,'metrics',None), score=score,
                            ranking=[(r[1],r[0]) for r in viable])
@@ -423,8 +499,10 @@ class Experiment:
             self.event('GOAL' if not hits else 'CONFLICT')
             self.done = True
             return
+        self.window = rolling_window(self.tr, self.elapsed, self.ttc, self.steps*DT)
         self.poll()
         if not hits:
+            self.prepare_backup()
             if self.pending or self.future:
                 self.discard('forecast cleared')
             else:
@@ -437,17 +515,19 @@ class Experiment:
         budget = max(.10, np.percentile(self.costs[-20:], 95)/1000 if self.costs else .1)
         reserve = .35+1.5*np.linalg.norm(v)/ACC+budget
         trigger = min(self.steps*DT, reserve+1.3+np.linalg.norm(v-obstacle.v))
-        stop = brake(self.tr, self.elapsed, self.scene, self.tracks)
-        if (self.pending or self.future) and self.tick >= self.deadline:
+        missed = bool(self.pending or self.future) and self.tick >= self.deadline
+        if missed:
             if self.tick == self.deadline and self.commit():
                 return
             self.discard('stale or invalid at handover')
-        if stop and self.ttc < 2. and brake(
-                self.tr, self.elapsed+DT, self.scene, self.tracks, 1) is None:
-            self.intervene(stop)
-            return
-        if self.ttc <= reserve or (stop is None and self.ttc < 1.5):
-            self.intervene(stop)
+        stop = self.take_backup()
+        prepared = stop is not None
+        self.prepare_backup()
+        if stop is None:
+            stop = brake(self.tr, self.elapsed, self.scene, self.tracks)
+        if (self.ttc <= reserve or ((missed or self.backup is None) and stop is not None)
+                or (stop is None and self.ttc < 1.5)):
+            self.intervene(stop, prepared)
             return
         if self.pending:
             delay = self.deadline-self.tick
@@ -466,7 +546,12 @@ class Experiment:
             return
         if self.tick < self.next_try:
             return
-        lead = max(1, int(min(.7, self.ttc-reserve)*10))
+        # Keep a verified prefix while the planner runs, with at least two
+        # ticks of computation time whenever the stopping reserve permits.
+        lead = min(7, int((self.window.safe-self.elapsed+1e-9)/DT),
+                   int((self.ttc-reserve)/DT))
+        if lead < 2 and not self.reactive:
+            return
         if self.reactive:
             lead = 1
         if self.ttc <= trigger and self.elapsed+lead*DT < self.tr.total_time:

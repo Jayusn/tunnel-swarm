@@ -37,6 +37,14 @@ def view(sim, case, log):
     if sim.switches or sim.brakes:
         remaining = positions(sim.tr,np.linspace(sim.elapsed,sim.tr.total_time,120))
         items.append(line(3,remaining,.063,GREEN))
+    if not sim.done and sim.phase not in ('BRAKING','STOPPED'):
+        end = sim.tr.derivative(sim.window.end)
+        items.append(marker(15,Marker.SPHERE,end,(.105,)*3,(.02,.1,.23,1.)))
+        if len(sim.window.guide) >= 2:
+            items.append(line(16,sim.window.guide,.073,(.02,.74,.85)))
+        if sim.backup is not None:
+            items.append(line(17,sim.backup.points,.085,(.88,.12,.56)))
+            items.append(marker(18,Marker.CUBE,sim.backup.points[-1],(.11,)*3,(.88,.12,.56,1.)))
     if sim.pending:
         curve = sim.pending[0][2]
         points = positions(curve,np.linspace(0.,curve.total_time,70))
@@ -66,7 +74,7 @@ def view(sim, case, log):
     ms = '---' if not sim.costs else '%.1fms' % sim.costs[-1]
     label.text = (f'Predictive RRT* + MINCO   {case}   {sim.phase}   {sim.tick*DT:.1f}s\n'
                   f'UAV {np.linalg.norm(sim.tr.derivative(sim.elapsed,1)):.2f} m/s   {tracks}   TTC {ttc}   '
-                  f'Horizon {sim.steps*DT:.1f}s\n'
+                  f'Horizon {sim.steps*DT:.1f}s   Brake {"READY" if sim.backup else "---"}\n'
                   f'{sim.selected}  {ms}   Candidates {len(sim.pending)}   Plans {sim.attempts}   '
                   f'Switch {sim.switches}   Cancel {sim.cancels}   Min gap {log.closest:.2f}m')
     items.append(label)

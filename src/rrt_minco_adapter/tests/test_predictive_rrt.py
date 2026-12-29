@@ -6,7 +6,7 @@ from types import SimpleNamespace
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]/'rrt_core'))
-from predictive_rrt import Tracker, Experiment, conflicts, fit, score_route, solve, needs_refinement
+from predictive_rrt import Tracker, Experiment, conflicts, fit, score_route, solve, needs_refinement, rolling_window
 from predictive_world import observations
 from preview_3d import VoxelScene, plan_trajectory
 
@@ -88,6 +88,63 @@ class PredictiveTests(unittest.TestCase):
         sim.poll()
         self.assertEqual(sim.phase, 'PENDING')
         self.assertIs(sim.pending[0][2], curve)
+
+    def rolling_sim(self):
+        scene = VoxelScene(dict(scene=dict(bounds=[-2,6,-2,6], resolution=.1),
+                                voxels=[[-1.5,-1.5,.1]]))
+        tr = fit(scene, [[0,0,.5],[1,0,.5],[2,0,.5],[3,0,.5]],
+                 [4.,3.,4.], np.zeros((2,3)))
+        sim = Experiment(scene,tr)
+        self.addCleanup(sim.pool.shutdown)
+        return sim
+
+    def test_rolling_prefix(self):
+        sim = self.rolling_sim()
+        window = rolling_window(sim.tr,0.,None)
+        self.assertAlmostEqual(window.length,.8)
+        self.assertAlmostEqual(sim.tr.derivative(window.end)[0],2.,places=3)
+        later = rolling_window(sim.tr,2.,.6)
+        self.assertGreater(later.end,window.end)
+        self.assertAlmostEqual(later.safe,2.5)
+        self.assertLessEqual(later.length,.8)
+        np.testing.assert_allclose(later.guide[-1],sim.tr.derivative(2.5),atol=1e-8)
+        self.assertLessEqual(rolling_window(sim.tr,2.,None,1.).safe,3.)
+
+    def test_planner_timeout_uses_reserved_stop(self):
+        sim = self.rolling_sim()
+        for _ in range(21):
+            sim.step({})
+        self.assertEqual(sim.attempts,0)
+        reserved = sim.backup
+        self.assertIsNotNone(reserved)
+        late = Future()
+        sim.future, sim.deadline = late, sim.tick+1
+        # This observation blocks the original motion beyond the braking point.
+        sim.step({0: ([1.45,0.,.5],[.2,.2,.8])})
+        self.assertTrue(late.cancelled())
+        self.assertEqual(sim.phase,'BRAKING')
+        self.assertIs(sim.tr,reserved)
+        self.assertTrue(sim.events[-1]['prepared'])
+        for k in range(3):
+            np.testing.assert_allclose(reserved.derivative(0,k),
+                                       sim.initial.derivative(sim.tick*.1,k),atol=1e-6)
+        for k in (1,2):
+            np.testing.assert_allclose(reserved.derivative(reserved.total_time,k),0.,atol=1e-6)
+
+    def test_new_obstacle_invalidates_backup(self):
+        sim = self.rolling_sim()
+        for _ in range(21):
+            sim.step({})
+        old = sim.backup
+        self.assertIsNotNone(old)
+        sim.tick += 1
+        sim.elapsed += .1
+        self.assertIs(sim.take_backup(),old)
+        sim.tracks = {0:Tracker().update((old.points[-1],[.2,.2,.8]),30)}
+        self.assertIsNone(sim.take_backup())
+        sim.tracks = {}
+        sim.tick += 1
+        self.assertIsNone(sim.take_backup())
 
     def test_clear_and_blocked(self):
         data = dict(scene=dict(bounds=[-2,6,-2,6], resolution=.1),
