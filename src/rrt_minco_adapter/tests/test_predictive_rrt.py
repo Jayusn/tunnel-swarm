@@ -52,10 +52,15 @@ class PredictiveTests(unittest.TestCase):
                 if i==60:
                     break
 
-    def test_mixed_eight_tracks(self):
-        trackers = [Tracker() for _ in range(8)]
-        for tick, frame in enumerate(observations('mixed8',42)):
-            self.assertEqual(set(frame),set(range(8)))
+    def test_mixed_tracks(self):
+        for case, count in [('mixed6',3), ('mixed8',5)]:
+            with self.subTest(case=case):
+                self.check_mixed_tracks(case,count)
+
+    def check_mixed_tracks(self,case,count):
+        trackers = [Tracker() for _ in range(count+3)]
+        for tick, frame in enumerate(observations(case,42)):
+            self.assertEqual(set(frame),set(range(count+3)))
             centers = np.array([o.center for o in frame.values()])
             for i, obs in frame.items():
                 if i:
@@ -65,8 +70,8 @@ class PredictiveTests(unittest.TestCase):
                 obj = trackers[i].update(obs,30)
                 if tick >= 10:
                     t = (tick+30)*DT
-                    expected = orbit(t,i,MIXED_ORBITS) if i<5 else swing(t,i-5)
-                    self.assertEqual(obj.model,'CT' if i<5 else 'PEND')
+                    expected = orbit(t,i,MIXED_ORBITS) if i<count else swing(t,i-count)
+                    self.assertEqual(obj.model,'CT' if i<count else 'PEND')
                     np.testing.assert_allclose(obj.path[-1],expected,atol=.002)
 
     def test_rope_blocks_passage_above_ball(self):

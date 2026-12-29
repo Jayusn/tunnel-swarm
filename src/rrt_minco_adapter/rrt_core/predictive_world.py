@@ -5,7 +5,7 @@ import numpy as np
 from scipy.special import ellipj
 
 CASES = ('clear', 'crossing', 'opposite', 'accelerate', 'stop', 'turn', 'leave',
-         'offset', 'multi', 'successive', 'random', 'blocked', 'circle', 'circles', 'pendulum', 'mixed8')
+         'offset', 'multi', 'successive', 'random', 'blocked', 'circle', 'circles', 'pendulum', 'mixed6', 'mixed8')
 DT = .1
 # Keep the (centre, bounding dimensions) interface for the legacy box planner.
 Sphere = namedtuple('Sphere', 'center size')
@@ -22,6 +22,7 @@ MIXED_ORBITS = ((1.6,.95,.8,.68,10.,1.2,6.),
                 (3.28,3.28,.75,.68,-11.,-2.2,9.),
                 (1.45,2.38,1.,.42,8.,-.7,7.),
                 (3.3,1.15,.95,.6,-7.,2.,8.))
+MIXED_CASES = {"mixed6": MIXED_ORBITS[:3], "mixed8": MIXED_ORBITS}
 # Fixed pivot, rope length, maximum angle, time of a downward vertical crossing.
 SWINGS = (((1.17,1.03,2.17),1.10,.54,4.),
           ((2.23,1.97,2.42),1.20,.48,7.),
@@ -56,11 +57,11 @@ def observations(case, seed):
     for tick in range(651):
         t = tick*DT
         xy = centre + velocity*(t-5.1)
-        if case in ('circle','circles','pendulum','mixed8'):
+        if case in ('circle','circles','pendulum') or case in MIXED_CASES:
             orbits = {'circle': ORBITS[:1], 'circles': ORBITS,
-                      'pendulum': (), 'mixed8': MIXED_ORBITS}[case]
+                      'pendulum': (), **MIXED_CASES}[case]
             frame = {i: Sphere(orbit(t,i,orbits), [.24]*3) for i in range(len(orbits))}
-            if case in ('pendulum','mixed8'):
+            if case == 'pendulum' or case in MIXED_CASES:
                 for i,spec in enumerate(SWINGS):
                     frame[len(orbits)+i] = Pendulum(swing(t,i), [.24]*3, spec[0])
             yield frame
