@@ -5,7 +5,7 @@ import json
 import numpy as np
 from online_sim import Simulation
 from predictive_world import DT, CASES, observations
-from predictive_rrt import Experiment, HALF
+from predictive_rrt import Experiment, HALF, sphere_gap
 from preview_3d import VoxelScene, plan_trajectory
 
 
@@ -36,8 +36,14 @@ class Log:
         delta = abs(near-p)-r
         for key,(center,size) in frame.items():
             self.truth[sim.tick,key] = center
-            delta = np.vstack((delta, abs(p-center)-np.array(size)/2))
             obj = sim.tracks[key]
+            if obj.sphere:
+                radius = size[0]/2
+                self.closest = min(self.closest, max(0., np.linalg.norm(p-center)-radius))
+                self.margin = min(self.margin, sphere_gap(p-center, HALF, radius))
+                self.body_gap = min(self.body_gap, sphere_gap(p-center, [.185,.185,.125], radius))
+            else:
+                delta = np.vstack((delta, abs(p-center)-np.array(size)/2))
             for k, pred in enumerate(obj.path):
                 self.forecasts.append((sim.tick,key,k,*pred,obj.model,obj.sigma[k]))
         self.closest = min(self.closest, np.linalg.norm(np.maximum(delta,0.),axis=1).min())

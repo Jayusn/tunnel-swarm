@@ -4,6 +4,14 @@
 横穿，观察提前计算、延迟切换和减速错峰
 bash ~/match_ws/src/rrt_minco_adapter/scripts/run_predictive_rrt_sim.sh crossing
 
+圆周运动小球，观察转弯预测和避障
+bash ~/match_ws/src/rrt_minco_adapter/scripts/run_predictive_rrt_sim.sh circle
+
+红球直径 0.24 m，以 (1.60, 0.95, 1.05) m 为圆心，水平逆时针运动，半径 0.75 m，10 秒一圈。
+细红圈只供观察。黄色半透明小球表示未来预测，CT 表示已选中匀速转弯模型。
+规划器只收到当前观测。RRT 搜索用外接立方体引导，预测版动态校验按球体计算，旧版对照按外接立方体计算。
+可在命令末尾追加 playback:=0.5 慢放。
+
 随机运动，观察补搜和错峰通过
 bash ~/match_ws/src/rrt_minco_adapter/scripts/run_predictive_rrt_sim.sh random obstacle_seed:=42
 
@@ -60,7 +68,7 @@ SWITCHING 的 ranking 为复核后的排序。若只剩一类可行路线，仍�
 从 (0,0,0.5) 到 (4,4,0.5)，XY 各为 -2 至 6 m，Z 为 0.4 至 1.5 m。
 速度上限 0.5 m/s，垂直速度上限 0.15 m/s，加速度上限 0.8 m/s²。
 机体中心到障碍表面按各轴膨胀，水平 0.30 m，垂直 0.225 m。
-每 0.1 s 收到当前箱体 ID、中心和尺寸。根据观测误差选择匀速、匀加速或转弯模型。
+每 0.1 s 收到当前障碍物 ID、中心和尺寸。根据观测误差选择匀速、匀加速或转弯模型。
 预测窗口可用 horizon:=3.0 设置，范围 1 至 3 s。仿真按轨迹运动，不模拟雷达漏检或飞控跟踪误差。
 
 结果

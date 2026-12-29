@@ -10,7 +10,7 @@ from local_repair import peak_curvature
 from local_rrt_core import plan
 from moving_minco import MovingTrajectory, splice
 from preview_3d import channel_sampler, plan_trajectory
-from predictive_world import DT
+from predictive_world import DT, Sphere
 
 SPEED, ACC = .5, .8
 WINDOW_M, GUIDE_M = 2., .8
@@ -60,7 +60,36 @@ class Tracker:
         k = int(np.argmin(self.errors+[0., .00001, .000005]))
         sigma = (.012+min(.18, self.errors[k]/DT))*t[:, 0]
         return SimpleNamespace(path=models[k], size=size, sigma=sigma, model=('CV','CA','CT')[k],
-                               v=vel, samples=len(v)+1)
+                               v=vel, samples=len(v)+1, sphere=isinstance(box, Sphere))
+
+
+def sphere_gap(relative, half, radius):
+    """Signed separation of a ball from an axis-aligned vehicle envelope."""
+    return np.linalg.norm(np.maximum(abs(relative)-half, 0.), axis=-1)-radius
+
+
+def sphere_entry(p, delta, radius):
+    # Split the relative chord at the vehicle's six faces. In each interval
+    # the squared distance to the box is a quadratic in normalized time.
+    cuts = [0., 1.]
+    for x, dx, h in zip(p, delta, HALF):
+        if abs(dx) > 1e-12:
+            cuts.extend(u for u in ((-h-x)/dx, (h-x)/dx) if 0. < u < 1.)
+    cuts.sort()
+    for lo, hi in zip(cuts, cuts[1:]):
+        mid = p+delta*((lo+hi)/2)
+        active = abs(mid) > HALF
+        offset = (p+delta*lo-np.sign(mid)*HALF)*active
+        v = delta*active
+        a, b, c = v@v, offset@v, offset@offset-radius**2
+        if c <= 1e-12:
+            return lo
+        disc = b*b-a*c
+        if b < 0 and disc >= -1e-14:
+            root = c/(-b+np.sqrt(max(0., disc)))
+            if root <= hi-lo+1e-12:
+                return lo+root
+    return None
 
 
 def conflicts(tr, start, tracks, delay=0, count=None):
@@ -84,7 +113,14 @@ def conflicts(tr, start, tracks, delay=0, count=None):
         enter = np.maximum(0., np.where(still, -np.inf, np.minimum(a,b)).max(axis=1))
         leave = np.minimum(1., np.where(still, np.inf, np.maximum(a,b)).min(axis=1))
         hit = np.flatnonzero((enter <= leave) & ~np.any(still & (abs(rel[:-1]) > h), axis=1))
-        if len(hit):
+        if getattr(obj, 'sphere', False):
+            # The bounding box above is only a broad-phase filter.
+            for j in hit:
+                entry = sphere_entry(rel[j], delta[j], h[j,0]-HALF[0])
+                if entry is not None:
+                    result.append(((j+entry)*DT, key))
+                    break
+        elif len(hit):
             result.append(((hit[0]+enter[hit[0]])*DT, key))
     return sorted(result)
 
@@ -179,14 +215,20 @@ def dynamic_risk(curve, tracks, delay):
     hazard = 0.
     for obj in tracks.values():
         future = obj.path[delay:]
-        gap = (abs(positions(curve, DT*np.arange(len(future)))-future)
-               -obj.size/2-HALF-obj.sigma[delay:, None]).max(axis=1)
+        relative = positions(curve, DT*np.arange(len(future)))-future
+        if obj.sphere:
+            gap = sphere_gap(relative, HALF, obj.size[0]/2)-obj.sigma[delay:]
+        else:
+            gap = (abs(relative)-obj.size/2-HALF).max(axis=1)-obj.sigma[delay:]
         hazard = max(hazard, proximity(gap))
         # A nearly stationary obstacle can remain across the path just beyond
         # the prediction window. Penalize postponing the same crossing.
         if np.linalg.norm(obj.v) < .05 and curve.total_time > (len(future)-1)*DT:
             later = positions(curve, np.linspace((len(future)-1)*DT, curve.total_time, 48))
-            residual = (abs(later-future[-1])-obj.size/2-HALF).max(axis=1).min()
+            if obj.sphere:
+                residual = sphere_gap(later-future[-1], HALF, obj.size[0]/2).min()
+            else:
+                residual = (abs(later-future[-1])-obj.size/2-HALF).max(axis=1).min()
             hazard = max(hazard, np.clip(1.-residual/.2,0.,2.))
     return hazard
 

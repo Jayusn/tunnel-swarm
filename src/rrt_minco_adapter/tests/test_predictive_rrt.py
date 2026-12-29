@@ -7,7 +7,7 @@ import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]/'rrt_core'))
 from predictive_rrt import Tracker, Experiment, conflicts, fit, score_route, solve, needs_refinement, rolling_window
-from predictive_world import observations
+from predictive_world import observations, orbit, DT
 from preview_3d import VoxelScene, plan_trajectory
 
 
@@ -22,6 +22,31 @@ class PredictiveTests(unittest.TestCase):
             self.assertEqual(obj.model, expected)
             np.testing.assert_allclose(obj.path[1,:2], motion(1.), atol=1e-9)
             self.assertTrue(np.all(np.diff(obj.sigma)>0))
+
+    def test_circle_tracking(self):
+        tracker = Tracker()
+        frames = observations('circle',42)
+        for i in range(101):
+            ball = next(frames)[0]
+            obj = tracker.update(ball,30)
+            self.assertTrue(obj.sphere)
+            self.assertAlmostEqual(np.linalg.norm(obj.path[0]-[1.6,.95,1.05]),.75)
+            if i >= 10:
+                self.assertEqual(obj.model,'CT')
+                np.testing.assert_allclose(obj.path[-1],orbit((i+30)*DT),atol=1e-8)
+        np.testing.assert_allclose(obj.path[0],orbit(0.),atol=1e-9)
+
+    def test_sphere_sweep_and_corner_clearance(self):
+        tr = SimpleNamespace(times=[0,1], total_time=1., durations=np.ones(1),
+                             coefficients=np.zeros((1,6,3)))
+        ball = SimpleNamespace(path=np.array([[-1.,0,0],[1.,0,0]]), sphere=True,
+                               size=np.array([.24]*3), sigma=np.zeros(2))
+        self.assertAlmostEqual(conflicts(tr,0.,{0:ball})[0][0],.02895)
+        # Inside the bounding cube at the closest point, outside the ball.
+        ball.path[:,1:] = [.40,.325]
+        self.assertFalse(conflicts(tr,0.,{0:ball}))
+        ball.path[:,1:] = [.38,.305]
+        self.assertTrue(conflicts(tr,0.,{0:ball}))
 
     def test_between_frames(self):
         tr = SimpleNamespace(times=[0,1], total_time=1., durations=np.ones(1),

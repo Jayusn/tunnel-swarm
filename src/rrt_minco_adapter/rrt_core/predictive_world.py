@@ -1,9 +1,18 @@
-"""Independent 10 Hz box observations. Linear motion between frames."""
+"""Independent 10 Hz obstacle observations. Linear motion between frames."""
+from collections import namedtuple
+
 import numpy as np
 
 CASES = ('clear', 'crossing', 'opposite', 'accelerate', 'stop', 'turn', 'leave',
-         'offset', 'multi', 'successive', 'random', 'blocked')
+         'offset', 'multi', 'successive', 'random', 'blocked', 'circle')
 DT = .1
+# Keep the (centre, bounding dimensions) interface for the legacy box planner.
+Sphere = namedtuple('Sphere', 'center size')
+
+
+def orbit(t):
+    angle = 1.2 + 2*np.pi*(t-6.)/10.
+    return [1.6+.75*np.cos(angle), .95+.75*np.sin(angle), 1.05]
 
 
 def observations(case, seed):
@@ -18,6 +27,9 @@ def observations(case, seed):
     for tick in range(651):
         t = tick*DT
         xy = centre + velocity*(t-5.1)
+        if case == 'circle':
+            yield {0: Sphere(orbit(t), [.24]*3)}
+            continue
         if case == 'clear':
             yield {}
             continue
