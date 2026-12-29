@@ -30,7 +30,7 @@ def derivative_bounds(controls):
 class MovingTrajectory:
     derivative = MincoTrajectory.derivative
 
-    def __init__(self, guide, scene, velocity, acceleration, end_va=None, heads=None):
+    def __init__(self, guide, scene, velocity, acceleration, end_va=None, heads=None, max_speed=.2):
         boundary = np.vstack((guide.optimized_knots, velocity, acceleration))
         if end_va is not None:
             boundary = np.vstack((boundary, *end_va))
@@ -51,7 +51,7 @@ class MovingTrajectory:
                 speeds = derivative_bounds(v)
                 climb = derivative_bounds(v[:, :, 2:])
                 accel = derivative_bounds(a)
-                need = np.maximum.reduce((speeds/.2, climb/scene.vertical_limit, np.sqrt(accel/.8)))
+                need = np.maximum.reduce((speeds/max_speed, climb/scene.vertical_limit, np.sqrt(accel/.8)))
                 if need.max() > 1.:
                     # Increase only overloaded spans, preserving timing elsewhere.
                     dt *= np.where(need > 1., np.minimum(need*1.015, 1.35), 1.)

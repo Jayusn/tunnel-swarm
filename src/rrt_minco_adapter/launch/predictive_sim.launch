@@ -1,0 +1,24 @@
+<launch>
+  <arg name="map_file" default="$(env HOME)/rrt_maps/site.json"/>
+  <arg name="scenario" default="crossing"/>
+  <arg name="seed" default="7"/>
+  <arg name="obstacle_seed" default="42"/>
+  <arg name="horizon" default="3.0"/>
+  <arg name="playback" default="1.0"/>
+  <arg name="rviz" default="true"/>
+  <group if="$(eval env('ROS_MASTER_URI').rstrip('/') == 'http://127.0.0.1:14330')">
+    <node pkg="rrt_minco_adapter" type="predictive_sim.py" name="rrt_online_sim" required="true" output="screen">
+      <param name="scenario" value="$(arg scenario)" type="str"/>
+      <param name="seed" value="$(arg seed)" type="int"/>
+      <param name="obstacle_seed" value="$(arg obstacle_seed)" type="int"/>
+      <param name="map_file" value="$(arg map_file)"/>
+      <param name="horizon" value="$(arg horizon)" type="double"/>
+      <param name="playback" value="$(arg playback)" type="double"/>
+      <param name="rviz" value="$(arg rviz)" type="bool"/>
+    </node>
+    <node if="$(arg rviz)" pkg="tf2_ros" type="static_transform_publisher" name="sim_origin"
+          args="0 0 0 0 0 0 rrt_sim_map rrt_sim_start"/>
+    <node if="$(arg rviz)" pkg="rviz" type="rviz" name="predictive_view" required="true"
+          args="-d $(find rrt_minco_adapter)/config/online_rrt.rviz"/>
+  </group>
+</launch>
