@@ -4,7 +4,7 @@
 横穿，观察提前计算、延迟切换和减速错峰
 bash ~/match_ws/src/rrt_minco_adapter/scripts/run_predictive_rrt_sim.sh crossing
 
-随机运动，观察空间绕行
+随机运动，观察补搜和错峰通过
 bash ~/match_ws/src/rrt_minco_adapter/scripts/run_predictive_rrt_sim.sh random obstacle_seed:=42
 
 障碍提前离开，慢放观察取消
@@ -32,7 +32,10 @@ bash ~/match_ws/src/rrt_minco_adapter/scripts/run_predictive_rrt_sim.sh turn
 
 两类候选均从同一预计切换位置、速度、加速度出发，比较到任务终点的全部剩余轨迹。
 综合代价越低越好。长度权重 25%，时长 30%，平滑度 18%，净空风险 22%，计算耗时 5%。
-长度和时长分别按 6 m、14 s 归一化。平滑度综合平均 jerk 平方与峰值曲率。
+长度项额外计入两倍远离终点的累计距离。长度和时长分别按 6 m、14 s 归一化。
+候选长度超过直线距离的 1.25 倍、峰值曲率超过 4 /m 或累计回退超过 5 cm 时，
+若距切换还剩 0.2 至 0.3 秒，进入 REFINING，以最新预测补搜一次。仍可选原候选，切换时间不变。
+障碍物速度低于 0.05 m/s 时，评分还考虑预测期末位置对后续航段的阻挡，减少反复减速。平滑度综合平均 jerk 平方与峰值曲率。
 静态净空按体素膨胀后采样估计，动态净空只计算预测窗口内的风险，取两项风险的较大值。
 耗时按单条候选的搜索、拟合与校验时间计，100 ms 封顶。整轮计算耗时另记。
 切换时用最新预测重新筛选和评分。events.json 中 PENDING 的 candidates 和 metrics 逐项对应。

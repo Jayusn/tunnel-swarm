@@ -1,11 +1,12 @@
 import sys
 import unittest
+from concurrent.futures import Future
 from pathlib import Path
 from types import SimpleNamespace
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]/'rrt_core'))
-from predictive_rrt import Tracker, Experiment, conflicts, fit, score_route, solve
+from predictive_rrt import Tracker, Experiment, conflicts, fit, score_route, solve, needs_refinement
 from predictive_world import observations
 from preview_3d import VoxelScene, plan_trajectory
 
@@ -62,12 +63,31 @@ class PredictiveTests(unittest.TestCase):
         self.assertTrue(sim.selected.startswith('FULL'))
 
     def test_score_penalizes_each_cost(self):
-        m = dict(length_m=5.,duration_s=12.,mean_jerk_sq=.4,curvature=2.,
+        m = dict(length_m=5.,backtrack_m=.1,duration_s=12.,mean_jerk_sq=.4,curvature=2.,
                  static_risk=.2,dynamic_risk=.2,compute_ms=20.)
         for key in m:
             worse = dict(m)
             worse[key] *= 2
             self.assertGreater(score_route(worse),score_route(m))
+
+    def test_refinement_keeps_original_candidate(self):
+        scene = VoxelScene(dict(scene=dict(bounds=[-2,6,-2,6], resolution=.1),
+                                voxels=[[-1.5,-1.5,.1]]))
+        curve = fit(scene, [[0,0,.5],[1,0,.5]], [4.], np.zeros((2,3)))
+        curve.metrics = dict(length_m=1., curvature=.1, backtrack_m=0.)
+        self.assertFalse(needs_refinement(curve))
+        for key, value in [('length_m',1.4),('curvature',6.),('backtrack_m',.1)]:
+            altered = SimpleNamespace(points=curve.points, metrics=dict(curve.metrics))
+            altered.metrics[key] = value
+            self.assertTrue(needs_refinement(altered))
+        sim = Experiment(scene,curve)
+        self.addCleanup(sim.pool.shutdown)
+        sim.pending = [(1., 'FULL_LEFT', curve, None)]
+        sim.future = Future()
+        sim.future.set_result(([], [], .02))
+        sim.poll()
+        self.assertEqual(sim.phase, 'PENDING')
+        self.assertIs(sim.pending[0][2], curve)
 
     def test_clear_and_blocked(self):
         data = dict(scene=dict(bounds=[-2,6,-2,6], resolution=.1),

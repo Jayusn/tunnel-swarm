@@ -131,7 +131,7 @@ def restart_path(scene, tracks, start, goal, seed):
 def score_route(metrics):
     # Dimensionless costs, lower is better. Saturate the solve-time term at 100 ms.
     smooth = .5*(metrics['mean_jerk_sq']/4 + metrics['curvature']/4)
-    return (.25*metrics['length_m']/6 + .30*metrics['duration_s']/14 +
+    return (.25*(metrics['length_m'] + 2*metrics['backtrack_m'])/6 + .30*metrics['duration_s']/14 +
             .18*smooth + .22*max(metrics['static_risk'], metrics['dynamic_risk']) +
             .05*min(metrics['compute_ms']/100, 1.))
 
@@ -148,7 +148,19 @@ def dynamic_risk(curve, tracks, delay):
         gap = (abs(positions(curve, DT*np.arange(len(future)))-future)
                -obj.size/2-HALF-obj.sigma[delay:, None]).max(axis=1)
         hazard = max(hazard, proximity(gap))
+        # A nearly stationary obstacle can remain across the path just beyond
+        # the prediction window. Penalize postponing the same crossing.
+        if np.linalg.norm(obj.v) < .05 and curve.total_time > (len(future)-1)*DT:
+            later = positions(curve, np.linspace((len(future)-1)*DT, curve.total_time, 48))
+            residual = (abs(later-future[-1])-obj.size/2-HALF).max(axis=1).min()
+            hazard = max(hazard, np.clip(1.-residual/.2,0.,2.))
     return hazard
+
+
+def needs_refinement(path):
+    direct = np.linalg.norm(path.points[-1]-path.points[0])
+    return (path.metrics['length_m'] > 1.25*direct or path.metrics['curvature'] > 4.
+            or path.metrics['backtrack_m'] > .05)
 
 
 def evaluate_quality(curve, scene, clearance_tree, tracks, delay, compute_ms):
@@ -166,7 +178,9 @@ def evaluate_quality(curve, scene, clearance_tree, tracks, delay, compute_ms):
     dist = clearance_tree.query(pts/scene.half, p=np.inf)[0]
     static = proximity((dist-1.)*scene.half.min())
     dynamic = dynamic_risk(curve, tracks, delay)
+    distances = np.linalg.norm(curve.points-curve.points[-1],axis=1)
     return dict(length_m=np.linalg.norm(np.diff(curve.points,axis=0),axis=1).sum(),
+                backtrack_m=np.maximum(np.diff(distances), 0.).sum(),
                 duration_s=curve.total_time, mean_jerk_sq=integral/curve.total_time,
                 curvature=peak_curvature(curve.points), static_risk=static,
                 dynamic_risk=dynamic, compute_ms=compute_ms)
@@ -275,6 +289,7 @@ class Experiment:
         self.pending, self.selected = [], ''
         self.done = False
         self.next_try = 0
+        self.refreshed = False
 
     def event(self, name, **fields):
         if name in ('HOLD','CONFLICT','TIMEOUT','GOAL'):
@@ -294,15 +309,19 @@ class Experiment:
         self.cancels += 1
         self.event('CANCELLED', reason=reason)
 
-    def start(self, lead):
-        self.deadline = self.tick+lead
-        self.join = self.elapsed+lead*DT
+    def start(self, lead, refresh=False):
+        self.refreshed = refresh
         self.attempts += 1
-        self.selected = ''
-        self.event('PREPLANNING', ttc=self.ttc, obstacle=self.threat, deadline=self.deadline*DT,
+        if not refresh:
+            self.deadline = self.tick+lead
+            self.join = self.elapsed+lead*DT
+            self.selected = ''
+        self.event('REFINING' if refresh else 'PREPLANNING', ttc=self.ttc,
+                   obstacle=self.threat, deadline=self.deadline*DT,
                    predicted_contact_s=self.tick*DT+self.ttc, lead_s=lead*DT)
         self.future = self.pool.submit(solve, self.tr, self.join, self.scene,
-                                       self.tracks, self.threat, self.ttc, lead, self.seed, self.clearance_tree)
+                                       self.tracks, self.threat, self.ttc, lead,
+                                       self.seed + (3 if refresh else 0), self.clearance_tree)
         self.submitted = self.tick
 
     def poll(self):
@@ -315,6 +334,9 @@ class Experiment:
             return
         self.future = None
         self.costs.append(cost*1000)
+        # A second search uses newer observations at the same handover.
+        # Keep the first solution available even if the refinement fails.
+        routes = sorted(self.pending+routes, key=lambda r:r[0])
         self.pending = routes
         if routes:
             self.selected = routes[0][1]
@@ -350,6 +372,9 @@ class Experiment:
             err = [np.linalg.norm(self.tr.derivative(self.elapsed,k)-path.derivative(0,k))
                    for k in range(3)]
             if max(err) <= 1e-6:
+                if self.future:
+                    self.future.cancel()
+                    self.future = None
                 self.tr, self.elapsed = path, 0.
                 self.selected, self.pending = name, []
                 self.switches += 1
@@ -428,7 +453,12 @@ class Experiment:
             delay = self.deadline-self.tick
             self.pending = [r for r in self.pending if not conflicts(r[2], 0., self.tracks, delay)]
             if self.pending:
-                self.selected = self.pending[0][1]
+                _, self.selected, path, _ = self.pending[0]
+                if not self.refreshed and 2 <= delay <= 3 and needs_refinement(path):
+                    self.start(delay, refresh=True)
+                return
+            if self.future:
+                self.selected = ''
                 return
             self.discard('updated prediction invalidated candidates')
             return
