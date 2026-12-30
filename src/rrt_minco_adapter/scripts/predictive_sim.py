@@ -127,7 +127,7 @@ def main():
     goal = (4.,4.,.5)
     if case == 'large6':
         data = large_map(data)
-        goal = (6.,10.,.5)
+        goal = (11.,6.,.5)
     scene = VoxelScene(data)
     world = rospy.Publisher('~map',Marker,queue_size=1,latch=True)
     display = rospy.Publisher('~display',MarkerArray,queue_size=1,latch=True)
