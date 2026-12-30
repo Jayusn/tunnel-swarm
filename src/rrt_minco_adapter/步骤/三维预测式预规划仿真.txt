@@ -7,7 +7,7 @@ bash ~/match_ws/src/rrt_minco_adapter/scripts/run_predictive_rrt_sim.sh crossing
 大地图六球仿真（16 m × 16 m，三个圆周球、三个绳系摆球）
 bash ~/match_ws/src/rrt_minco_adapter/scripts/run_predictive_rrt_sim.sh large6
 
-X、Y 均为 -4 至 12 m，起点 (0,0,0.5)，终点 (8,8,0.5)，最高 1.5 m。
+X、Y 均为 -4 至 12 m，起点 (0,0,0.5)，终点 (6,10,0.5)，最高 1.5 m。
 仿真在内存中将 site.json 原区域的水平尺寸放大 2 倍，体素仍为 0.1 m，高度不变。
 这是模拟扩展，没有新增实测区域，不修改保存地图。只用于单场景仿真，batch 仍用原地图。
 
