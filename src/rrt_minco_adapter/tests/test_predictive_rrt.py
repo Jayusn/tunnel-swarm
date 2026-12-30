@@ -6,7 +6,7 @@ from types import SimpleNamespace
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]/'rrt_core'))
-from predictive_rrt import Tracker, Experiment, conflicts, fit, score_route, solve, needs_refinement, rolling_window
+from predictive_rrt import HALF, sphere_gap, Tracker, Experiment, conflicts, fit, score_route, solve, needs_refinement, rolling_window
 from predictive_world import observations, orbit, swing, DT, SWINGS, LARGE_CASES, LARGE_SWINGS, MIXED_CASES, large_map
 from preview_3d import VoxelScene, plan_trajectory
 
@@ -61,6 +61,12 @@ class PredictiveTests(unittest.TestCase):
         self.assertEqual(expanded['scene']['resolution'],.1)
         np.testing.assert_allclose(expanded['voxels'],
                                    [[x,y,.55] for x in (2.05,2.15) for y in (4.05,4.15)])
+
+    def test_large9_goal_clearance(self):
+        goal = np.array([11.,6.,.5])
+        for frame in observations('large9',42):
+            for ball in frame.values():
+                self.assertGreater(sphere_gap(goal-ball.center, HALF, ball.size[0]/2),0.)
 
     def test_mixed_tracks(self):
         for case, count in [('mixed6',3), ('mixed8',5), ('large6',3), ('large9',6)]:

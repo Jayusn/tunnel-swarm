@@ -29,7 +29,7 @@ MIXED_CASES["large6"] = ((1.45,.55,.8,.68,10.,2.35,4.),
 MIXED_CASES["large9"] = MIXED_CASES["large6"] + (
     (5.95,3.72,.72,.44,8.,1.57,23.),
     (8.60,6.66,.68,.45,-9.,-1.57,34.),
-    (10.12,5.52,.70,.50,11.,1.57,38.))
+    (10.00,5.40,.70,.38,11.,1.57,38.))
 LARGE_CASES = ('large6', 'large9')
 # Fixed pivot, rope length, maximum angle, time of a downward vertical crossing.
 SWINGS = (((1.17,1.03,2.17),1.10,.54,4.),
