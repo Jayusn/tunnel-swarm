@@ -23,10 +23,30 @@ MIXED_ORBITS = ((1.6,.95,.8,.68,10.,1.2,6.),
                 (1.45,2.38,1.,.42,8.,-.7,7.),
                 (3.3,1.15,.95,.6,-7.,2.,8.))
 MIXED_CASES = {"mixed6": MIXED_ORBITS[:3], "mixed8": MIXED_ORBITS}
+MIXED_CASES["large6"] = ((1.45,.55,.8,.68,10.,2.35,4.),
+                         (3.70,2.70,1.,.65,-9.,2.35,10.),
+                         (6.95,5.85,.8,.68,-11.,2.35,20.))
 # Fixed pivot, rope length, maximum angle, time of a downward vertical crossing.
 SWINGS = (((1.17,1.03,2.17),1.10,.54,4.),
           ((2.23,1.97,2.42),1.20,.48,7.),
           ((3.17,3.02,2.15),1.05,.55,10.))
+
+
+LARGE_SWINGS = (((2.10,2.10,2.17),1.10,.54,6.),
+                ((5.85,5.85,2.42),1.20,.48,17.),
+                ((7.25,7.25,2.15),1.05,.55,22.))
+
+
+def large_map(data):
+    """Double XY around the origin; subdivide each footprint at original resolution."""
+    meta = data['scene']
+    r = meta['resolution']
+    points = np.asarray(data['voxels'])
+    inside = ((points[:,:2] >= -2) & (points[:,:2] < 6)).all(axis=1)
+    centers = points[inside]*[2,2,1]
+    offsets = [[x,y,0.] for x in (-r/2,r/2) for y in (-r/2,r/2)]
+    return dict(scene=dict(meta,bounds=[-4.,12.,-4.,12.]),
+                voxels=(centers[:,None,:]+offsets).reshape(-1,3))
 
 
 def orbit(t, key=0, orbits=ORBITS):
@@ -35,9 +55,9 @@ def orbit(t, key=0, orbits=ORBITS):
     return [x+r*np.cos(angle), y+r*np.sin(angle), z]
 
 
-def swing(t, key):
+def swing(t, key, swings=SWINGS):
     # Exact undamped planar pendulum, theta'' = -(g/L) sin(theta).
-    pivot,length,amplitude,t0 = SWINGS[key]
+    pivot,length,amplitude,t0 = swings[key]
     k = np.sin(amplitude/2)
     sn = ellipj(np.sqrt(9.81/length)*(t-t0), k*k)[0]
     angle = 2*np.arcsin(k*sn)
@@ -46,7 +66,7 @@ def swing(t, key):
 
 
 def observations(case, seed):
-    if case not in CASES:
+    if case not in CASES and case != 'large6':
         raise ValueError(case)
     rng = np.random.default_rng(seed)
     # Ground truth uses only fixed world coordinates, never a planner's trajectory.
@@ -62,8 +82,9 @@ def observations(case, seed):
                       'pendulum': (), **MIXED_CASES}[case]
             frame = {i: Sphere(orbit(t,i,orbits), [.24]*3) for i in range(len(orbits))}
             if case == 'pendulum' or case in MIXED_CASES:
-                for i,spec in enumerate(SWINGS):
-                    frame[len(orbits)+i] = Pendulum(swing(t,i), [.24]*3, spec[0])
+                swings = LARGE_SWINGS if case == 'large6' else SWINGS
+                for i,spec in enumerate(swings):
+                    frame[len(orbits)+i] = Pendulum(swing(t,i,swings), [.24]*3, spec[0])
             yield frame
             continue
         if case == 'clear':

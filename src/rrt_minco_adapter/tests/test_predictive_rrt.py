@@ -7,7 +7,7 @@ import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]/'rrt_core'))
 from predictive_rrt import Tracker, Experiment, conflicts, fit, score_route, solve, needs_refinement, rolling_window
-from predictive_world import observations, orbit, swing, DT, SWINGS, MIXED_ORBITS
+from predictive_world import observations, orbit, swing, DT, SWINGS, LARGE_SWINGS, MIXED_CASES, large_map
 from preview_3d import VoxelScene, plan_trajectory
 
 
@@ -52,8 +52,18 @@ class PredictiveTests(unittest.TestCase):
                 if i==60:
                     break
 
+    def test_large_map(self):
+        data = dict(scene=dict(bounds=[-2,6,-2,6], resolution=.1),
+                    voxels=[[1.05,2.05,.55],[6.05,1.05,.55]])
+        expanded = large_map(data)
+        self.assertEqual(data['scene']['bounds'],[-2,6,-2,6])
+        self.assertEqual(expanded['scene']['bounds'],[-4,12,-4,12])
+        self.assertEqual(expanded['scene']['resolution'],.1)
+        np.testing.assert_allclose(expanded['voxels'],
+                                   [[x,y,.55] for x in (2.05,2.15) for y in (4.05,4.15)])
+
     def test_mixed_tracks(self):
-        for case, count in [('mixed6',3), ('mixed8',5)]:
+        for case, count in [('mixed6',3), ('mixed8',5), ('large6',3)]:
             with self.subTest(case=case):
                 self.check_mixed_tracks(case,count)
 
@@ -70,7 +80,8 @@ class PredictiveTests(unittest.TestCase):
                 obj = trackers[i].update(obs,30)
                 if tick >= 10:
                     t = (tick+30)*DT
-                    expected = orbit(t,i,MIXED_ORBITS) if i<count else swing(t,i-count)
+                    swings = LARGE_SWINGS if case == 'large6' else SWINGS
+                    expected = orbit(t,i,MIXED_CASES[case]) if i<count else swing(t,i-count,swings)
                     self.assertEqual(obj.model,'CT' if i<count else 'PEND')
                     np.testing.assert_allclose(obj.path[-1],expected,atol=.002)
 
