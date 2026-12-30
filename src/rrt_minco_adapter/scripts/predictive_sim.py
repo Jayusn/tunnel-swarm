@@ -13,7 +13,7 @@ from visualization_msgs.msg import Marker, MarkerArray
 from online_rrt_sim import draw_map, marker, line
 from predictive_rrt import Experiment, positions
 from predictive_world import DT, CASES, observations, orbit, ORBITS, MIXED_CASES, swing
-from predictive_world import large_map, LARGE_SWINGS, SWINGS
+from predictive_world import LARGE_CASES, large_map, LARGE_SWINGS, SWINGS
 from predictive_eval import Log, batch
 from preview_3d import VoxelScene, plan_trajectory
 
@@ -74,7 +74,7 @@ def view(sim, case, log):
             items.append(line(n+40, [obj.pivot,obj.path[0]], .02, (.06,.09,.17)))
             items.append(marker(n+41,Marker.CUBE,obj.pivot,(.10,)*3,(.1,.14,.23,1.)))
             swing_id = key-len(orbits) if mixed else key
-            swings = LARGE_SWINGS if case == 'large6' else SWINGS
+            swings = LARGE_SWINGS if case in LARGE_CASES else SWINGS
             arc = [swing(t,swing_id,swings) for t in np.linspace(0.,2.5,70)]
             items.append(line(n+42,arc,.012,(.8,.27,.22)))
         shape = Marker.SPHERE if obj.sphere else Marker.CUBE
@@ -85,7 +85,7 @@ def view(sim, case, log):
             items.append(marker(n+j,shape,obj.path[j],obj.size,(*GOLD,.25)))
             items.append(marker(n+j+1,shape,obj.path[j],obj.size+2*obj.sigma[j],(1.,.4,.0,.09)))
     label = marker(20,Marker.TEXT_VIEW_FACING,(-1.1,2.,2.45),(0.,0.,.145),(.02,.04,.14,1.))
-    if case == 'large6':
+    if case in LARGE_CASES:
         label.pose.position.x, label.pose.position.y = -2.2, 4.
         label.scale.z = .27
         items.append(line(19,[(-4,-4,0),(12,-4,0),(12,12,0),(-4,12,0),(-4,-4,0)],
@@ -121,11 +121,11 @@ def main():
         raise RuntimeError('Run run_predictive_rrt_sim.sh')
     rospy.init_node('rrt_online_sim')
     case,seed,obs,horizon = [rospy.get_param('~'+p) for p in ('scenario','seed','obstacle_seed','horizon')]
-    if case not in CASES + ('large6',):
-        raise ValueError(str(CASES + ('large6',)))
+    if case not in CASES + LARGE_CASES:
+        raise ValueError(str(CASES + LARGE_CASES))
     data = json.loads(Path(rospy.get_param('~map_file')).expanduser().read_text())
     goal = (4.,4.,.5)
-    if case == 'large6':
+    if case in LARGE_CASES:
         data = large_map(data)
         goal = (11.,6.,.5)
     scene = VoxelScene(data)

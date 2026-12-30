@@ -6,7 +6,7 @@
   <arg name="horizon" default="3.0"/>
   <arg name="playback" default="1.0"/>
   <arg name="rviz" default="true"/>
-  <arg name="view_config" value="$(eval 'predictive_large.rviz' if arg('scenario') == 'large6' else 'online_rrt.rviz')"/>
+  <arg name="view_config" value="$(eval 'predictive_large.rviz' if arg('scenario') in ('large6', 'large9') else 'online_rrt.rviz')"/>
   <group if="$(eval env('ROS_MASTER_URI').rstrip('/') == 'http://127.0.0.1:14330')">
     <node pkg="rrt_minco_adapter" type="predictive_sim.py" name="rrt_online_sim" required="true" output="screen">
       <param name="scenario" value="$(arg scenario)" type="str"/>

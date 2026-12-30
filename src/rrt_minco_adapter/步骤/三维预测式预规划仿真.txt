@@ -4,6 +4,12 @@
 横穿，观察提前计算、延迟切换和减速错峰
 bash ~/match_ws/src/rrt_minco_adapter/scripts/run_predictive_rrt_sim.sh crossing
 
+大地图九球仿真（六个圆周球、三个绳系摆球）
+bash ~/match_ws/src/rrt_minco_adapter/scripts/run_predictive_rrt_sim.sh large9
+
+在 large6 基础上增加三个直径 0.24 m 的红球，编号 3 至 5，周期为 8、9、11 秒。
+紫色摆球编号为 6 至 8。两组大地图的起终点、静态障碍和飞行限制相同。
+
 大地图六球仿真（16 m × 16 m，三个圆周球、三个绳系摆球）
 bash ~/match_ws/src/rrt_minco_adapter/scripts/run_predictive_rrt_sim.sh large6
 

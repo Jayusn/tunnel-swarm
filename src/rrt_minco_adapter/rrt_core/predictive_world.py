@@ -26,6 +26,11 @@ MIXED_CASES = {"mixed6": MIXED_ORBITS[:3], "mixed8": MIXED_ORBITS}
 MIXED_CASES["large6"] = ((1.45,.55,.8,.68,10.,2.35,4.),
                          (3.70,2.70,1.,.65,-9.,2.35,10.),
                          (6.95,5.85,.8,.68,-11.,2.35,20.))
+MIXED_CASES["large9"] = MIXED_CASES["large6"] + (
+    (5.95,3.72,.72,.44,8.,1.57,23.),
+    (8.60,6.66,.68,.45,-9.,-1.57,34.),
+    (10.12,5.52,.70,.50,11.,1.57,38.))
+LARGE_CASES = ('large6', 'large9')
 # Fixed pivot, rope length, maximum angle, time of a downward vertical crossing.
 SWINGS = (((1.17,1.03,2.17),1.10,.54,4.),
           ((2.23,1.97,2.42),1.20,.48,7.),
@@ -66,7 +71,7 @@ def swing(t, key, swings=SWINGS):
 
 
 def observations(case, seed):
-    if case not in CASES and case != 'large6':
+    if case not in CASES and case not in LARGE_CASES:
         raise ValueError(case)
     rng = np.random.default_rng(seed)
     # Ground truth uses only fixed world coordinates, never a planner's trajectory.
@@ -82,7 +87,7 @@ def observations(case, seed):
                       'pendulum': (), **MIXED_CASES}[case]
             frame = {i: Sphere(orbit(t,i,orbits), [.24]*3) for i in range(len(orbits))}
             if case == 'pendulum' or case in MIXED_CASES:
-                swings = LARGE_SWINGS if case == 'large6' else SWINGS
+                swings = LARGE_SWINGS if case in LARGE_CASES else SWINGS
                 for i,spec in enumerate(swings):
                     frame[len(orbits)+i] = Pendulum(swing(t,i,swings), [.24]*3, spec[0])
             yield frame
